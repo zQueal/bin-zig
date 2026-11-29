@@ -228,10 +228,11 @@ installed and logged in, its token is used
 ## Versioning
 
 Releases are tagged `vX.Y.Z`, starting at **v1.0.0** — the port matches the
-reference's feature set (marcosnils/bin v0.29.3, plus the v0.29.4 install and
-update fixes #312 and #313) and the fixes listed above, so it is no longer a
-moving `dev` build. `bin -v/--version` prints the version from
-`src/version.zig`; bump that and `.version` in `build.zig.zon` together.
+reference's feature set (marcosnils/bin v0.30.0, including the v0.29.4 install
+and update fixes #312 and #313 and the v0.30.0 gh CLI token change #321) and
+the fixes listed above, so it is no longer a moving `dev` build.
+`bin -v/--version` prints the version from `src/version.zig`; bump that and
+`.version` in `build.zig.zon` together.
 
 ## License
 
