@@ -204,6 +204,9 @@ installed and logged in, its token is used
 - The update bug fixed here (never upstreamed): `user/repo@tag` URLs no longer
   break `bin update` — the tag is split from the repo with the *last* `@`, and
   short/domain/full URL forms all round-trip correctly.
+- Version checks run in parallel (up to 10 at a time), so `bin update` on a
+  large config waits for the slowest batch instead of every repository in turn;
+  the reference still checks sequentially.
 - Updating a binary that is still running (never upstreamed): the file being
   replaced is moved to `.{name}.old` first, and Windows refuses to rename onto
   that sibling while it is still the running image — so a second `bin update`
@@ -211,6 +214,14 @@ installed and logged in, its token is used
   permission one, which is why running from an elevated shell never helped. A
   `.old` that cannot be removed is now stepped over as `.{name}.old.<n>` and
   reclaimed by a later update; the reference aborts in that situation.
+- Release assets that explicitly name another OS are not candidates. The
+  reference scores `darwin` as compatible on Windows because it contains the
+  `win` keyword, so a repository that stopped publishing Windows builds (for
+  example `tw93/Mole`) offered a macOS artefact, which then could not run.
+  Such an update now reports `Could not find any compatible files`; `-a`/`--all`
+  still lists every asset.
+- `bin update` and `bin ensure` report `binary <name> is not managed by bin`
+  for a name that resolves to nothing, instead of a bare lookup error.
 - `clean` and `info` are zig extensions (not present in the reference).
 - `bzip2`-compressed releases require a `bzip2` binary on PATH (the Zig std
   library dropped bzip2 in 0.15).

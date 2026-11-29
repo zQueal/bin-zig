@@ -91,6 +91,7 @@ pub const Filter = struct {
             var pref_matches = std.ArrayList(Asset).empty;
             defer pref_matches.deinit(allocator);
             for (as) |a| {
+                if (targetsOtherOs(a.name)) continue;
                 const sn = try sanitizeName(allocator, a.name, self.opts.current_version);
                 defer allocator.free(sn);
                 if (std.mem.eql(u8, sn, preferred)) try pref_matches.append(allocator, a);
@@ -108,8 +109,10 @@ pub const Filter = struct {
 
         var matches: []FilteredAsset = undefined;
         if (as.len == 1) {
-            matches = try allocator.alloc(FilteredAsset, 1);
-            matches[0] = .{ .repo_name = repo_name, .name = as[0].name, .display_name = as[0].display_name, .url = as[0].url, .extra_headers = as[0].extra_headers };
+            matches = try allocator.alloc(FilteredAsset, if (!self.opts.skip_scoring and targetsOtherOs(as[0].name)) 0 else 1);
+            if (matches.len == 1) {
+                matches[0] = .{ .repo_name = repo_name, .name = as[0].name, .display_name = as[0].display_name, .url = as[0].url, .extra_headers = as[0].extra_headers };
+            }
         } else if (self.opts.skip_scoring) {
             std.log.debug("--all flag was supplied, skipping scoring", .{});
             matches = try toFilteredAssets(allocator, repo_name, as);
@@ -167,6 +170,49 @@ pub const Filter = struct {
         return try allocator.dupe(Asset, matches.items);
     }
 
+    /// OS markers recognised in release asset names, beyond the current
+    /// platform's own spellings in utils.getOsKeywords().
+    const os_markers = [_][]const u8{
+        "windows", "win",     "win32", "win64", "winnt",
+        "linux",   "linux32", "linux64",
+        "darwin",  "macos",   "macosx", "osx",  "mac",   "apple",
+        "freebsd", "openbsd", "netbsd", "dragonfly",
+        "android", "ios",     "solaris", "illumos", "plan9", "aix", "hurd",
+    };
+
+    /// True when `name` names an OS other than this build's and does not name
+    /// this one. Markers are compared as whole tokens, because "darwin"
+    /// contains the Windows marker "win" as a substring.
+    fn targetsOtherOs(name: []const u8) bool {
+        var buf: [256]u8 = undefined;
+        const n = @min(name.len, buf.len);
+        const lower = std.ascii.lowerString(buf[0..n], name[0..n]);
+
+        var saw_current = false;
+        var saw_other = false;
+        var it = std.mem.tokenizeAny(u8, lower, "._-+~ @,/\\()[]{}");
+        while (it.next()) |token| {
+            var current = false;
+            for (utils.getOsKeywords()) |kw| {
+                if (std.mem.eql(u8, token, kw)) {
+                    current = true;
+                    break;
+                }
+            }
+            if (current) {
+                saw_current = true;
+                continue;
+            }
+            for (os_markers) |kw| {
+                if (std.mem.eql(u8, token, kw)) {
+                    saw_other = true;
+                    break;
+                }
+            }
+        }
+        return saw_other and !saw_current;
+    }
+
     fn scoreAssets(allocator: std.mem.Allocator, repo_name: []const u8, as: []const Asset) ![]FilteredAsset {
         // score map: repoName -> 1, each OS -> 10, each arch -> 5, OS-specific ext -> 15
         var keys = std.ArrayList(ScoreKey).empty;
@@ -203,6 +249,7 @@ pub const Filter = struct {
             }
         }
         if (!any_match or !isSupportedExt(name)) return 0;
+        if (targetsOtherOs(name)) return 0;
 
         var total: i32 = 0;
         for (keys) |k| {
@@ -996,6 +1043,58 @@ test "assets: isSupportedExt allows archives and unknown extensions" {
     try testing.expect(isSupportedExt("foo.exe"));
     try testing.expect(isSupportedExt("foo.zst"));
     try testing.expect(isSupportedExt("noext"));
+}
+
+// A repo that stopped publishing Windows builds (tw93/Mole) used to be offered
+// on Windows because "darwin" contains the Windows keyword "win"; the darwin
+// artefact was then downloaded and installed. OS markers are now matched as
+// whole tokens so a foreign-only release has no candidates.
+test "assets: OS markers in asset names are matched as tokens" {
+    const builtin = @import("builtin");
+    switch (builtin.os.tag) {
+        .windows => {
+            try testing.expect(Filter.targetsOtherOs("status-darwin-amd64"));
+            try testing.expect(Filter.targetsOtherOs("status-linux-amd64.tar.gz"));
+            try testing.expect(!Filter.targetsOtherOs("status-windows-amd64.exe"));
+            try testing.expect(!Filter.targetsOtherOs("status-win64.zip"));
+            try testing.expect(!Filter.targetsOtherOs("status-amd64.exe"));
+        },
+        .linux => {
+            try testing.expect(Filter.targetsOtherOs("status-darwin-amd64"));
+            try testing.expect(Filter.targetsOtherOs("status-windows-amd64.exe"));
+            try testing.expect(!Filter.targetsOtherOs("status-linux-amd64.tar.gz"));
+            try testing.expect(!Filter.targetsOtherOs("status-amd64.tar.gz"));
+        },
+        .macos => {
+            try testing.expect(Filter.targetsOtherOs("status-windows-amd64.exe"));
+            try testing.expect(Filter.targetsOtherOs("status-linux-amd64.tar.gz"));
+            try testing.expect(!Filter.targetsOtherOs("status-darwin-amd64"));
+            try testing.expect(!Filter.targetsOtherOs("status-macos-arm64"));
+        },
+        else => {},
+    }
+}
+
+test "assets: a release that stopped shipping this OS has no candidates" {
+    const allocator = testing.allocator;
+    const as = [_]Asset{
+        .{ .name = "analyze-darwin-amd64" },
+        .{ .name = "analyze-darwin-arm64" },
+        .{ .name = "binaries-darwin-amd64.tar.gz" },
+        .{ .name = "binaries-darwin-arm64.tar.gz" },
+        .{ .name = "status-darwin-amd64" },
+        .{ .name = "status-darwin-arm64" },
+        .{ .name = "SHA256SUMS" },
+    };
+    const matches = try Filter.scoreAssets(allocator, "tw93/Mole", &as);
+    defer allocator.free(matches);
+
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .macos) {
+        try testing.expect(matches.len > 0);
+    } else {
+        try testing.expectEqual(@as(usize, 0), matches.len);
+    }
 }
 
 test "assets: globMatch handles star and question" {

@@ -34,7 +34,8 @@ the irreversible step.
   upstream's semantics, defaults, prompts, flags, config JSON, and CLI text.
   Do not invent a "better" UX while porting. Zig-only improvements must be
   deliberate, documented in `README.md` under *Notes vs. the reference*, and
-  listed under [Preserve these divergences](#preserve-these-divergences).
+  listed under
+  [Preserve these advantages](#preserve-these-advantages-over-upstream).
 - **Windows x86_64 is the only shipped target.** Other targets may build, but
   releases contain one file: a Windows `.exe`. Do not add release assets for
   Linux/macOS/Android unless the user explicitly asks.
@@ -55,7 +56,7 @@ the irreversible step.
 
 ```sh
 zig version                                   # must be 0.15.2
-zig build test --summary all                  # full test suite (98 tests at 1.0.4)
+zig build test --summary all                  # full test suite (currently 102 tests)
 zig build -Doptimize=ReleaseSafe              # native Windows release build
 zig build -Dtarget=x86_64-windows -Doptimize=ReleaseSafe  # portable baseline check
 ```
@@ -145,6 +146,11 @@ For each sync:
    Read the release notes (`gh release view <tag> -R marcosnils/bin`) and the
    linked PRs. Port the *intent and edge cases*, not the Go syntax.
 
+   Before translating, re-read
+   [Preserve these advantages](#preserve-these-advantages-over-upstream).
+   Where the diff touches one of them, keep our behaviour and adapt the port
+   to it.
+
 3. Port in this order; each step ends with a working build:
    1. `pkg/options` / `pkg/config` — flags, env vars, config fields.
    2. `pkg/assets` — asset scoring, selection, sanitization, extraction.
@@ -155,6 +161,9 @@ For each sync:
    6. `pkg/prompt`, `pkg/strings` — interactive and formatting helpers.
 
 4. Translation rules:
+   - Before porting a file, check it against
+     [Preserve these advantages](#preserve-these-advantages-over-upstream).
+     Do not replace a listed behaviour with upstream's implementation.
    - Parse URLs through `Provider` (`src/providers.zig`). Do not hand-roll
      host/path parsing in a command.
    - Fetch with `http_util.zig`; it applies proxy env vars, auth headers, and
@@ -203,8 +212,9 @@ For each sync:
 
 - `std.ArrayList(T).empty` plus allocator-taking methods (`append(alloc, x)`,
   `deinit(alloc)`). The 0.16 API is different; do not import it.
-- `std.http.Client` does not apply proxy environment variables automatically;
-  `http_util.zig` does.
+- `std.http.Client` does not apply proxy environment variables automatically,
+  and has no `NO_PROXY` matching; `http_util.zig` provides both. Keep
+  `clientFor`'s bypass client process-lifetime like the others.
 - TLS handshakes on one shared client race in 0.15.2; parallel update checks
   use one client per worker.
 - `std.zip` flate rebasing can panic when extracting zip/gz archives; see the
@@ -217,22 +227,155 @@ For each sync:
 - On Windows, renaming over a running image fails; use the existing atomic
   install path in `src/install.zig`.
 
-### Preserve these divergences
+### Preserve these advantages over upstream
 
-These are intentional and documented in `README.md`; do not "fix" them back to
-upstream behaviour:
+These are deliberate improvements over the Go reference. Some do not exist
+upstream; others fix cases where upstream hangs, installs the wrong artefact,
+or fails outright. `README.md` *Notes vs. the reference* is the user-facing
+copy of this list; keep the two in sync.
 
-- `user/repo@tag` URLs survive `bin update` (tag split with the last `@`).
-- Updating a running binary steps over an unremovable `.old` sibling instead of
-  failing with `Access is denied`.
-- `clean` and `info` commands (Zig extensions).
-- Transfer deadline plus bounded retries (`--timeout`, `--retries`,
-  `BIN_TIMEOUT`, `BIN_RETRIES`).
-- `goinstall` resolves module paths with `go` and reads the version from the
-  installed binary's build info.
-- Bare `.gz`/`.xz`/`.bz2` assets are installed under the decompressed asset
-  name.
-- Android arm64 cross-build support in the Justfile.
+When a sync touches one of these areas, port upstream's intent into our shape
+instead of replacing the behaviour with upstream's. Before finishing a sync,
+walk this list and run the tests named with each item. If upstream later adopts
+an equivalent, keep our regression test, verify the semantics match, and update
+both lists instead of dropping the protection.
+
+#### Transfers never hang silently
+
+- **Ours:** `--timeout <seconds>` (default 30, `0` disables, or `BIN_TIMEOUT`)
+  measures inactivity, not total transfer time; `--retries <n>` (default 2, or
+  `BIN_RETRIES`) retries a transfer that fails mid-flight or stalls. Each
+  attempt runs on its own thread, and a stalled attempt is abandoned and
+  retried on a fresh connection. That is the only way to recover on Windows,
+  where a blocked Winsock read cannot be woken from another thread.
+- **Upstream:** no deadline and no retries; a peer that stops sending data
+  blocks `bin` forever with no output.
+- **Code:** `src/timeout.zig`, `src/http_util.zig` (`getBody`),
+  `src/download.zig`.
+- **Tests:** "the watchdog flags a transfer that goes silent", "retries are
+  bounded and limited to transfer failures", "a peer that goes silent is
+  aborted instead of hanging".
+- **Do not:** replace the attempt/retry wrapper with a bare blocking read, or
+  tear down the process-lifetime HTTP clients: an abandoned attempt can still
+  be using them (see the ownership comments in `timeout.zig`).
+
+#### Dead connections are retried, not fatal
+
+- **Ours:** connection-level failures (`HttpConnectionClosing`, resets,
+  premature EOF) are retried. The classification is a denylist, so only "the
+  server answered" and "the local environment refused" stop a run. A failed
+  request marks its pooled connection closing, so the dead socket is not
+  reused by the retry.
+- **Upstream:** Go's standard client manages its own pool. The 0.15.2 client
+  does not, and without this a stale keep-alive socket aborted a whole
+  `bin update` run.
+- **Code:** `src/http_util.zig`, `src/timeout.zig`, `src/download.zig`.
+- **Test:** "connection-level failures are retried, decisions are not".
+- **Do not:** turn the classification back into an allowlist; names the stdlib
+  adds for the same situation would abort a run again.
+
+#### Version checks run in parallel
+
+- **Ours:** `bin update` checks up to 10 binaries at once, with one HTTP client
+  per worker because concurrent TLS handshakes on a shared 0.15.2 client race.
+  Wall time is bounded by the slowest batch, not the sum of all repositories.
+- **Upstream:** `cmd/update.go` still carries the TODO for this and checks
+  sequentially.
+- **Code:** `src/update.zig` (`default_update_parallelism`, `checkWorker`).
+- **Do not:** collapse the pool back into a sequential loop or share one
+  `std.http.Client` across workers.
+
+#### Asset selection rejects another OS
+
+- **Ours:** OS markers are matched as whole tokens, so `darwin` does not match
+  the Windows keyword `win`. A release that only ships another OS (for example
+  `tw93/Mole` after it dropped Windows) reports `Could not find any compatible
+  files` instead of offering a macOS binary. Single-asset releases and
+  preferred-asset re-selection follow the same rule; `-a`/`--all` still lists
+  everything.
+- **Upstream:** substring scoring accepts `darwin` on Windows through `win`,
+  then downloads and installs a binary that cannot run.
+- **Code:** `src/assets.zig` (`targetsOtherOs` and its guards in
+  `filterAssets`/`scoreAsset`), `src/utils.zig` (`getOsKeywords`).
+- **Tests:** "assets: OS markers in asset names are matched as tokens",
+  "assets: a release that stopped shipping this OS has no candidates".
+
+#### `user/repo@tag` installs keep updating
+
+- **Ours:** github, gitlab and codeberg split a trailing `@tag` off the repo
+  name with `lastIndexOfScalar` (so repo names containing `@` still work) and
+  fetch that tag. The repo identity stays clean, so the managed entry can be
+  updated later.
+- **Upstream:** the `@tag` stays in the repo name, so the API path is wrong and
+  the next update fails.
+- **Code:** the "update-bug fix" blocks in `src/github.zig`, `src/gitlab.zig`
+  and `src/codeberg.zig`.
+- **Do not:** move the split into shared URL parsing that runs after the repo
+  name is persisted, and do not drop the tag from the initial fetch.
+
+#### Updating a running Windows binary works
+
+- **Ours:** write `.new`, move the target to `.{name}.old`, rename into place
+  with rollback, then reclaim `.old`. An `.old` that cannot be removed (because
+  it is the running image) is stepped over as `.{name}.old.<n>`.
+- **Upstream:** renames onto the running image and fails with `Access is
+  denied`; elevation does not help because it is a sharing violation.
+- **Code:** `src/install.zig` (`saveToDisk`, `pickOldPath`).
+- **Tests:** "saveToDisk: replaces a target whose .old sibling cannot be
+  removed", "saveToDisk: reclaims the plain .old sibling when it can be
+  deleted".
+- **Do not:** replace it with a plain `rename`/`copyFile`/retry-with-sleep.
+
+#### Unmanaged names get a clear error
+
+- **Ours:** `update` and `ensure` report `binary <name> is not managed by bin`
+  when a name resolves to nothing, instead of surfacing a bare lookup error.
+- **Upstream:** `getBinPath` returns the raw `LookPath` error.
+- **Code:** `src/update.zig` (`resolveManagedPath`), `src/ensure.zig`.
+- **Do not:** replace this with `@errorName` passthrough or a bare
+  `FileNotFound`.
+
+#### Extra commands and a cross-build target
+
+- **Ours:** `bin clean` clears the `cache` directory next to `default_path`
+  and reports items and bytes reclaimed (`src/clean.zig`). `bin info` prints
+  GitHub, GitLab and Codeberg rate limits using the same tokens as the
+  providers (`src/info.zig`). The Justfile `build-android` target
+  cross-compiles `aarch64-linux-android` with `ReleaseSafe`.
+- **Upstream:** none of these commands or targets exist.
+- **Do not:** remove them as unknown commands, drop them from the command list
+  and completion in `src/main.zig`, or delete the Justfile target.
+
+#### Kept on purpose although not active
+
+- `src/download.zig` also contains a range-chunk downloader (`download`,
+  `downloadOnce`, `downloadParallel`) with per-chunk progress and watchdogs.
+  The current install/update path buffers releases in memory via
+  `downloadToMemory`, so it is not on the hot path. Keep it compiling; if a
+  future sync starts streaming releases to disk, wire it in instead of
+  deleting it.
+
+#### These look like divergences but are upstream parity
+
+Do not preserve these as local behaviour; port them forward with upstream and
+keep their tests: `ensure` hash verification, `.jar` assets kept intact
+(upstream #197), bare `.gz`/`.xz`/`.bz2` naming (upstream #308),
+auto-select-previous on update (#312), `?filter=` persistence (#302), the pin
+marker column in `list` (#294), and goinstall's module/ref/build-info handling.
+A regression here is a porting bug, not a lost feature.
+
+#### Sync checklist for this section
+
+1. Read this section before translating, and keep it open while reviewing the
+   upstream diff.
+2. For every change in `src/assets.zig`, `src/http_util.zig`,
+   `src/timeout.zig`, `src/download.zig`, `src/install.zig`, `src/update.zig`,
+   `src/clean.zig`, `src/info.zig` or a provider init, identify which item
+   above it touches.
+3. Run `zig build test --summary all`; every test named above must still pass.
+4. Update `README.md` *Notes vs. the reference* in the same commit.
+5. When reachable, spot-check the Windows paths: update a running `bin.exe`,
+   and update a repository whose new release has no Windows asset.
 
 ## Release workflow
 

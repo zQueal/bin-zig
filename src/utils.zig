@@ -4,9 +4,12 @@ pub fn getOsKeywords() []const []const u8 {
     const builtin = @import("builtin");
     const os = builtin.os.tag;
     return switch (os) {
-        .windows => &[_][]const u8{ "windows", "win" },
-        .linux => &[_][]const u8{ "linux" },
-        .macos => &[_][]const u8{ "darwin", "macos", "osx" },
+        .windows => &[_][]const u8{ "windows", "win", "win32", "win64", "winnt" },
+        .linux => &[_][]const u8{ "linux", "linux32", "linux64" },
+        .macos => &[_][]const u8{ "darwin", "macos", "macosx", "osx", "mac", "apple" },
+        .freebsd => &[_][]const u8{"freebsd"},
+        .openbsd => &[_][]const u8{"openbsd"},
+        .netbsd => &[_][]const u8{"netbsd"},
         else => &[_][]const u8{ @tagName(os) },
     };
 }
