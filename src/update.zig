@@ -1,6 +1,7 @@
 const std = @import("std");
 const cli = @import("cli.zig");
 const config = @import("config.zig");
+const http_util = @import("http_util.zig");
 const install_mod = @import("install.zig");
 const prompt = @import("prompt.zig");
 const providers = @import("providers.zig");
@@ -27,7 +28,7 @@ pub fn update(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
     // Process-lifetime and thread-safe: a stalled attempt can be abandoned while
     // still inside this client (see timeout.zig), so it is never torn down, and
     // its allocator must be safe to use from the attempt threads.
-    var client = std.http.Client{ .allocator = std.heap.smp_allocator };
+    var client = http_util.initClient(std.heap.smp_allocator);
     try client.ca_bundle.rescan(std.heap.smp_allocator);
 
     // Resolve which binaries to process.
@@ -89,7 +90,11 @@ pub fn update(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
             std.log.info("{s} is a pinned binary", .{p});
             continue;
         }
-        try jobs.append(std.heap.smp_allocator, .{ .path = p, .bin = b });
+        try jobs.append(std.heap.smp_allocator, .{
+            .path = p,
+            .bin = b,
+            .binary_path = config.expandEnv(allocator, b.path, env) catch b.path,
+        });
     }
 
     // Check all binaries concurrently: the version checks are independent
@@ -251,6 +256,9 @@ const default_update_parallelism = 10;
 const CheckJob = struct {
     path: []const u8,
     bin: config.Binary,
+    /// The binary's path with the environment expanded, for providers that read
+    /// metadata from the installed file (goinstall build info).
+    binary_path: []const u8,
 };
 
 const CheckResult = struct {
@@ -273,7 +281,7 @@ fn checkWorker(ctx: *CheckCtx) void {
     // Each worker gets its own HTTP client: concurrent TLS handshakes on a
     // shared client race in the 0.15.2 stdlib. Per-worker clients still get
     // keep-alive reuse across the requests that worker performs.
-    var client = std.http.Client{ .allocator = ctx.allocator };
+    var client = http_util.initClient(ctx.allocator);
     client.ca_bundle.rescan(ctx.allocator) catch return;
     // Not deinit'ed: an abandoned attempt (see timeout.zig) can still be inside
     // this client. `ctx.allocator` is already the thread-safe smp allocator.
@@ -292,6 +300,7 @@ fn checkWorker(ctx: *CheckCtx) void {
             continue;
         };
         std.log.debug("Using provider '{s}' for '{s}'", .{ provider.getID(), job.bin.url });
+        provider.setBinaryPath(job.binary_path);
 
         result.info = getLatestVersion(ctx.allocator, &client, &job.bin, &provider) catch |err| blk: {
             result.err = err;

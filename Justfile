@@ -15,6 +15,11 @@ debug:
     zig build
     @echo "Debug build complete."
 
+# Cross-compile for Android arm64 (Zig bundles the sysroot; no NDK needed)
+build-android:
+    zig build -Dtarget=aarch64-linux-android -Doptimize=ReleaseSafe
+    @echo "Android build complete. Binary is at zig-out/bin/bin"
+
 # Install the binary to the system (requires bin_dir to be set in config)
 # This uses the bin-zig executable itself to "self-manage" if you have it in path, 
 # but for a first time install, we just copy it.

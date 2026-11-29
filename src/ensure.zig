@@ -1,6 +1,7 @@
 const std = @import("std");
 const cli = @import("cli.zig");
 const config = @import("config.zig");
+const http_util = @import("http_util.zig");
 const install_mod = @import("install.zig");
 const providers = @import("providers.zig");
 
@@ -10,7 +11,7 @@ pub fn ensure(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
     // Process-lifetime and thread-safe: a stalled attempt can be abandoned while
     // still inside this client (see timeout.zig), so it is never torn down, and
     // its allocator must be safe to use from the attempt threads.
-    var client = std.http.Client{ .allocator = std.heap.smp_allocator };
+    var client = http_util.initClient(std.heap.smp_allocator);
     try client.ca_bundle.rescan(std.heap.smp_allocator);
 
     var bins_to_process = std.ArrayList(config.Binary).empty;

@@ -147,14 +147,15 @@ test "providers: docker URL defaults to library/ and latest" {
     try std.testing.expectEqualStrings("latest", d.tag);
 }
 
-test "providers: goinstall URL parses repo and tag" {
+test "providers: goinstall URL parses import path and ref" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     const g = try providers.goinstall.GoInstall.init(allocator, "goinstall://github.com/charmbracelet/glow@v1.5.1");
-    try std.testing.expectEqualStrings("glow", g.name);
-    try std.testing.expectEqualStrings("github.com/charmbracelet/glow", g.repo);
-    try std.testing.expectEqualStrings("v1.5.1", g.tag);
+    try std.testing.expectEqualStrings("github.com/charmbracelet/glow", g.import_path);
+    try std.testing.expectEqualStrings("v1.5.1", g.ref);
+    try std.testing.expectEqualStrings("goinstall://github.com/charmbracelet/glow@v1.5.1", g.url);
+    try std.testing.expectEqualStrings("goinstall", providers.goinstall.GoInstall.getID());
 }
 
 test "providers: semver comparison drives update checks" {

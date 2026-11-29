@@ -63,8 +63,6 @@ pub const GitHub = struct {
             }
         }
 
-        const token = try getGithubToken(allocator);
-
         // GHES support
         const ghes_base = std.process.getEnvVarOwned(allocator, "GHES_BASE_URL") catch "";
         defer if (ghes_base.len > 0) allocator.free(ghes_base);
@@ -72,10 +70,19 @@ pub const GitHub = struct {
         defer if (ghes_upload.len > 0) allocator.free(ghes_upload);
         const ghes_auth = std.process.getEnvVarOwned(allocator, "GHES_AUTH_TOKEN") catch "";
         defer if (ghes_auth.len > 0) allocator.free(ghes_auth);
+        const ghes = ghes_base.len > 0 and ghes_upload.len > 0 and ghes_auth.len > 0;
+
+        var token = try getGithubToken(allocator);
+        // gh CLI fallback (marcosnils/bin#321): when no token env var is set and
+        // this is not GHES, reuse a logged-in gh CLI's token. GHES always uses
+        // GHES_AUTH_TOKEN, never the public github.com token.
+        if (token.len == 0 and !ghes) {
+            token = ghCliToken();
+        }
 
         var api_base: []const u8 = "https://api.github.com";
         var final_token = token;
-        if (ghes_base.len > 0 and ghes_upload.len > 0 and ghes_auth.len > 0) {
+        if (ghes) {
             api_base = try std.fmt.allocPrint(allocator, "{s}/api/v3", .{ghes_base});
             final_token = ghes_auth;
         }
@@ -263,13 +270,102 @@ pub const GitHub = struct {
 };
 
 fn getGithubToken(allocator: std.mem.Allocator) ![]const u8 {
-    if (std.process.getEnvVarOwned(allocator, "GITHUB_AUTH_TOKEN")) |t| {
+    var env = try std.process.getEnvMap(allocator);
+    return tokenFromEnv(&env);
+}
+
+/// Token precedence of the reference: GITHUB_AUTH_TOKEN wins over GITHUB_TOKEN.
+fn tokenFromEnv(env: *const std.process.EnvMap) []const u8 {
+    if (env.get("GITHUB_AUTH_TOKEN")) |t| {
         if (t.len > 0) return t;
-    } else |_| {}
-    if (std.process.getEnvVarOwned(allocator, "GITHUB_TOKEN")) |t| {
+    }
+    if (env.get("GITHUB_TOKEN")) |t| {
         if (t.len > 0) return t;
-    } else |_| {}
+    }
     return "";
+}
+
+/// Resolves the public github.com token for callers that are not a provider
+/// (the `info` command): environment variables first, then the gh CLI.
+pub fn defaultToken(allocator: std.mem.Allocator) ![]const u8 {
+    var env = try std.process.getEnvMap(allocator);
+    const env_token = tokenFromEnv(&env);
+    if (env_token.len > 0) return env_token;
+    return ghCliToken();
+}
+
+/// ghCLIToken returns the github.com token of a logged-in gh CLI, or "" when gh
+/// is not installed or not logged in. The result is cached so commands that
+/// create many providers (`bin update`) run gh only once.
+var gh_token_mutex: std.Thread.Mutex = .{};
+var gh_token_cached: ?[]const u8 = null;
+
+fn ghCliToken() []const u8 {
+    // Keep the test suite hermetic: it must not depend on a developer's gh
+    // login or spawn processes it does not control.
+    if (@import("builtin").is_test) return "";
+    gh_token_mutex.lock();
+    defer gh_token_mutex.unlock();
+    if (gh_token_cached) |t| return t;
+    const token = readGhCliToken() orelse "";
+    gh_token_cached = token;
+    return token;
+}
+
+const gh_timeout_ns = 5 * std.time.ns_per_s;
+
+const GhCommand = struct {
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    out: []const u8 = &.{},
+    err: ?anyerror = null,
+
+    fn execute(self: *GhCommand) void {
+        const result = std.process.Child.run(.{
+            .allocator = std.heap.smp_allocator,
+            .argv = &[_][]const u8{ "gh", "auth", "token", "--hostname", "github.com" },
+            .max_output_bytes = 64 * 1024,
+        }) catch |err| {
+            self.err = err;
+            self.done.store(true, .release);
+            return;
+        };
+        if (result.term != .Exited or result.term.Exited != 0) {
+            self.err = error.GhAuthFailed;
+            std.heap.smp_allocator.free(result.stdout);
+        } else {
+            self.out = std.mem.trim(u8, result.stdout, " \t\r\n");
+        }
+        std.heap.smp_allocator.free(result.stderr);
+        self.done.store(true, .release);
+    }
+};
+
+/// Runs `gh auth token` on its own thread so a hung gh cannot block bin. The
+/// goroutine equivalent is bounded by exec.CommandContext in the reference.
+fn readGhCliToken() ?[]const u8 {
+    const state = std.heap.smp_allocator.create(GhCommand) catch return null;
+    state.* = .{};
+    const thread = std.Thread.spawn(.{}, GhCommand.execute, .{state}) catch return null;
+
+    var waited: u64 = 0;
+    while (!state.done.load(.acquire)) {
+        if (waited >= gh_timeout_ns) {
+            thread.detach();
+            std.log.debug("Not using gh CLI token: gh auth token timed out", .{});
+            return null;
+        }
+        std.Thread.sleep(20 * std.time.ns_per_ms);
+        waited += 20 * std.time.ns_per_ms;
+    }
+    thread.join();
+
+    if (state.err) |err| {
+        std.log.debug("Not using gh CLI token: {s}", .{@errorName(err)});
+        return null;
+    }
+    if (state.out.len == 0) return null;
+    std.log.debug("Using GitHub token from gh CLI", .{});
+    return state.out;
 }
 
 /// Minimal glob used for the github ?filter= release-tag matching.
@@ -298,4 +394,22 @@ test "github: the persisted URL keeps a release filter" {
     const plain = try GitHub.init(allocator, try std.Uri.parse("https://github.com/marcosnils/bin"), "github");
     const unchanged = try plain.urlWithFilter(allocator, "https://github.com/marcosnils/bin/releases/tag/v0.29.3");
     try std.testing.expectEqualStrings("https://github.com/marcosnils/bin/releases/tag/v0.29.3", unchanged);
+}
+
+// GITHUB_AUTH_TOKEN wins over GITHUB_TOKEN, and an empty value does not shadow
+// the other one (marcosnils/bin#321).
+test "github: token env precedence" {
+    var env = std.process.EnvMap.init(std.testing.allocator);
+    defer env.deinit();
+
+    try std.testing.expectEqualStrings("", tokenFromEnv(&env));
+
+    try env.put("GITHUB_TOKEN", "from-github-token");
+    try std.testing.expectEqualStrings("from-github-token", tokenFromEnv(&env));
+
+    try env.put("GITHUB_AUTH_TOKEN", "from-auth-token");
+    try std.testing.expectEqualStrings("from-auth-token", tokenFromEnv(&env));
+
+    try env.put("GITHUB_AUTH_TOKEN", "");
+    try std.testing.expectEqualStrings("from-github-token", tokenFromEnv(&env));
 }

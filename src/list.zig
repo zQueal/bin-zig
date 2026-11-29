@@ -28,14 +28,16 @@ pub fn list(allocator: std.mem.Allocator, conf: *config.Config, env: std.process
         const ep = config.expandEnv(allocator, b.path, env) catch b.path;
         defer allocator.free(ep);
         p_len = @max(p_len, ep.len);
-        v_len = @max(v_len, b.version.len);
+        // Reserve a column for the pin marker so pinned and unpinned versions
+        // line up (marcosnils/bin#294).
+        v_len = @max(v_len, b.version.len + 1);
         u_len = @max(u_len, b.url.len);
     }
 
     // Header (magenta italic, matching the reference).
     const header = try std.fmt.allocPrint(allocator, "\n{s}  {s}  {s}  {s}", .{
         cli.magentaItalic(padRight(allocator, "Path", p_len)),
-        cli.magentaItalic(padRight(allocator, "Version", v_len)),
+        cli.magentaItalic(padRight(allocator, " Version", v_len)),
         cli.magentaItalic(padRight(allocator, "URL", u_len)),
         cli.magentaItalic("Status"),
     });
@@ -56,7 +58,7 @@ pub fn list(allocator: std.mem.Allocator, conf: *config.Config, env: std.process
             status = cli.red(missing_msg);
         }
 
-        const marker = if (b.pinned) "*" else "";
+        const marker = if (b.pinned) "*" else " ";
         const version_col = try std.fmt.allocPrint(allocator, "{s}{s}", .{ marker, b.version });
         defer allocator.free(version_col);
 

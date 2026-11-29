@@ -1,4 +1,5 @@
 const std = @import("std");
+const github = @import("github.zig");
 const http_util = @import("http_util.zig");
 
 const RateLimitInfo = struct {
@@ -15,10 +16,10 @@ pub fn info(allocator: std.mem.Allocator) !void {
     // Process-lifetime and thread-safe: a stalled attempt can be abandoned while
     // still inside this client (see timeout.zig), so it is never torn down, and
     // its allocator must be safe to use from the attempt threads.
-    var client = std.http.Client{ .allocator = std.heap.smp_allocator };
+    var client = http_util.initClient(std.heap.smp_allocator);
     try client.ca_bundle.rescan(std.heap.smp_allocator);
 
-    const github_token = std.process.getEnvVarOwned(allocator, "GITHUB_TOKEN") catch "";
+    const github_token = github.defaultToken(allocator) catch "";
     const gitlab_token = std.process.getEnvVarOwned(allocator, "GITLAB_TOKEN") catch "";
     const codeberg_token = std.process.getEnvVarOwned(allocator, "CODEBERG_TOKEN") catch "";
 

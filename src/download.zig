@@ -1,5 +1,6 @@
 const std = @import("std");
 const cli = @import("cli.zig");
+const http_util = @import("http_util.zig");
 const timeout = @import("timeout.zig");
 const utils = @import("utils.zig");
 
@@ -158,8 +159,9 @@ pub fn downloadToMemory(allocator: std.mem.Allocator, client: *std.http.Client, 
 }
 
 fn downloadToMemoryOnce(allocator: std.mem.Allocator, client: *std.http.Client, url: []const u8, extra_headers: []const std.http.Header, watch: *timeout.Watch) ![]const u8 {
+    const req_client = http_util.clientFor(allocator, client, url);
     const uri = try std.Uri.parse(url);
-    var req = try client.request(.GET, uri, .{
+    var req = try req_client.request(.GET, uri, .{
         .redirect_behavior = @enumFromInt(5),
         .extra_headers = extra_headers,
         .headers = .{
@@ -218,11 +220,12 @@ fn downloadToMemoryOnce(allocator: std.mem.Allocator, client: *std.http.Client, 
 const max_memory_download = 4 * 1024 * 1024 * 1024; // 4GB
 
 fn fetchDownloadInfo(allocator: std.mem.Allocator, client: *std.http.Client, url: []const u8, watch: *timeout.Watch) !DownloadInfo {
+    const req_client = http_util.clientFor(allocator, client, url);
     const uri = std.Uri.parse(url) catch |err| {
         std.log.err("Failed to parse URL '{s}': {}", .{ url, err });
         return err;
     };
-    var req = client.request(.GET, uri, .{
+    var req = req_client.request(.GET, uri, .{
         .redirect_behavior = @enumFromInt(5),
         .headers = .{
             .user_agent = .{ .override = "bin-zig-cli" },
@@ -277,9 +280,9 @@ fn fetchDownloadInfo(allocator: std.mem.Allocator, client: *std.http.Client, url
 }
 
 fn downloadStreaming(allocator: std.mem.Allocator, client: *std.http.Client, url: []const u8, file: std.fs.File, watch: *timeout.Watch) !void {
-    _ = allocator;
+    const req_client = http_util.clientFor(allocator, client, url);
     const uri = try std.Uri.parse(url);
-    var req = try client.request(.GET, uri, .{
+    var req = try req_client.request(.GET, uri, .{
         .redirect_behavior = @enumFromInt(5),
         .headers = .{
             .user_agent = .{ .override = "bin-zig-cli" },
@@ -344,6 +347,7 @@ fn downloadStreaming(allocator: std.mem.Allocator, client: *std.http.Client, url
 }
 
 fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info: DownloadInfo, file: std.fs.File, options: DownloadOptions) !void {
+    const req_client = http_util.clientFor(allocator, client, info.final_url);
     std.log.info("Starting parallel download ({} threads, {d} bytes)...", .{ options.threads, info.size });
 
     const chunk_size = (info.size + options.threads - 1) / options.threads;
@@ -372,7 +376,7 @@ fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info
         targets[i] = target;
 
         contexts[i] = .{
-            .client = client,
+            .client = req_client,
             .url = info.final_url,
             .file = file,
             .start = start,

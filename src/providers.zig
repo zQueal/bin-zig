@@ -131,6 +131,16 @@ pub const Provider = struct {
         return self.id;
     }
 
+    /// Mirrors providers.BinaryPathSetter: providers that need the path of the
+    /// binary already installed on disk, e.g. goinstall reads the module from
+    /// its build info before checking for updates.
+    pub fn setBinaryPath(self: *Provider, path: []const u8) void {
+        switch (self.inner) {
+            .goinstall => |*g| g.setBinaryPath(path),
+            else => {},
+        }
+    }
+
     pub fn fetch(self: *Provider, allocator: std.mem.Allocator, client: *std.http.Client, opts: FetchOpts) !File {
         return switch (self.inner) {
             .github => |*g| fetchGitHubLike(allocator, client, g, opts),

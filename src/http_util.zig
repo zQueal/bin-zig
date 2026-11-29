@@ -7,6 +7,110 @@ const timeout = @import("timeout.zig");
 
 pub const max_json_body = 64 * 1024 * 1024;
 
+/// Builds an HTTP client that honours HTTP_PROXY, HTTPS_PROXY and ALL_PROXY.
+/// The 0.15.2 client only reads the environment when asked, so the reference's
+/// shared httpclient.Client behaviour needs this explicit call.
+pub fn initClient(allocator: std.mem.Allocator) std.http.Client {
+    var client = std.http.Client{ .allocator = allocator };
+    client.initDefaultProxies(std.heap.smp_allocator) catch |err| {
+        std.log.debug("could not read proxy environment: {s}", .{@errorName(err)});
+    };
+    return client;
+}
+
+/// Returns a client that bypasses the configured proxy when the URL matches
+/// NO_PROXY. A dedicated client is created for the bypassed host and kept for
+/// the life of the process, because an abandoned request may still be inside
+/// it (see timeout.zig).
+pub fn clientFor(allocator: std.mem.Allocator, client: *std.http.Client, url: []const u8) *std.http.Client {
+    if (client.http_proxy == null and client.https_proxy == null) return client;
+    if (!noProxyMatch(allocator, url)) return client;
+
+    const bypass = std.heap.smp_allocator.create(std.http.Client) catch return client;
+    bypass.* = .{ .allocator = std.heap.smp_allocator };
+    // Share the caller's (already rescanned) certificate bundle instead of
+    // paying for another rescan on every bypassed host.
+    bypass.ca_bundle = client.ca_bundle;
+    return bypass;
+}
+
+fn noProxyMatch(allocator: std.mem.Allocator, url: []const u8) bool {
+    const no_proxy = std.process.getEnvVarOwned(allocator, "NO_PROXY") catch
+        std.process.getEnvVarOwned(allocator, "no_proxy") catch return false;
+    defer allocator.free(no_proxy);
+    if (no_proxy.len == 0) return false;
+
+    const uri = std.Uri.parse(url) catch return false;
+    const host = uriHost(uri) orelse return false;
+    const port = uriPort(uri);
+
+    var it = std.mem.splitScalar(u8, no_proxy, ',');
+    while (it.next()) |entry| {
+        if (entryMatches(entry, host, port)) return true;
+    }
+    return false;
+}
+
+fn uriHost(uri: std.Uri) ?[]const u8 {
+    const h = uri.host orelse return null;
+    return switch (h) {
+        .raw => |s| s,
+        .percent_encoded => |s| s,
+    };
+}
+
+fn uriPort(uri: std.Uri) u16 {
+    if (uri.port) |p| return p;
+    return if (std.mem.eql(u8, uri.scheme, "https")) 443 else 80;
+}
+
+/// Matches a single NO_PROXY entry: "example.com", ".example.com", "*.example.com",
+/// "example.com:8080", "[::1]" or "*".
+fn entryMatches(raw_entry: []const u8, host: []const u8, port: u16) bool {
+    var entry = std.mem.trim(u8, raw_entry, " \t\r\n");
+    if (entry.len == 0) return false;
+    if (std.mem.eql(u8, entry, "*")) return true;
+
+    if (std.mem.startsWith(u8, entry, "http://")) {
+        entry = entry["http://".len..];
+    } else if (std.mem.startsWith(u8, entry, "https://")) {
+        entry = entry["https://".len..];
+    }
+    if (std.mem.indexOfScalar(u8, entry, '/')) |slash| entry = entry[0..slash];
+
+    var entry_host = entry;
+    var entry_port: ?u16 = null;
+    if (entry.len > 0 and entry[0] == '[') {
+        if (std.mem.indexOfScalar(u8, entry, ']')) |end| {
+            entry_host = entry[0 .. end + 1];
+            if (end + 2 <= entry.len and entry[end + 1] == ':') {
+                entry_port = std.fmt.parseInt(u16, entry[end + 2 ..], 10) catch null;
+            }
+        }
+    } else if (std.mem.lastIndexOfScalar(u8, entry, ':')) |colon| {
+        if (std.fmt.parseInt(u16, entry[colon + 1 ..], 10)) |p| {
+            entry_host = entry[0..colon];
+            entry_port = p;
+        } else |_| {}
+    }
+
+    if (entry_port) |p| {
+        if (p != port) return false;
+    }
+    if (entry_host.len == 0) return false;
+    if (entry_host[0] == '[') return std.ascii.eqlIgnoreCase(host, entry_host);
+
+    var pattern = entry_host;
+    if (pattern[0] == '*') pattern = pattern[1..];
+    if (pattern.len > 0 and pattern[0] == '.') pattern = pattern[1..];
+    if (pattern.len == 0) return false;
+
+    if (std.ascii.eqlIgnoreCase(host, pattern)) return true;
+    if (host.len <= pattern.len) return false;
+    const suffix_start = host.len - pattern.len;
+    return host[suffix_start - 1] == '.' and std.ascii.eqlIgnoreCase(host[suffix_start..], pattern);
+}
+
 /// One `getBody` attempt. It runs on its own thread so that a request which goes
 /// silent can be abandoned and retried, on platforms where the blocked read
 /// cannot be woken (see timeout.zig). The struct lives in the caller's arena and
@@ -30,6 +134,7 @@ const Attempt = struct {
 /// silent for `--timeout` seconds is given up on and retried instead of blocking
 /// the version check forever (see timeout.zig).
 pub fn getBody(allocator: std.mem.Allocator, client: *std.http.Client, url: []const u8, extra_headers: []const std.http.Header, limit: usize) ![]const u8 {
+    const request_client = clientFor(allocator, client, url);
     var label_buf: [512]u8 = undefined;
     const label = timeout.label(&label_buf, "requesting", url);
     var retrier = timeout.Retrier{ .label = label };
@@ -45,7 +150,7 @@ pub fn getBody(allocator: std.mem.Allocator, client: *std.http.Client, url: []co
         // the thread-safe allocator instead, and its result is never freed,
         // matching how the rest of the program treats process-lifetime memory.
         const thread = try std.Thread.spawn(.{}, Attempt.entry, .{
-            std.heap.smp_allocator, client, url, extra_headers, limit, watch, attempt,
+            std.heap.smp_allocator, request_client, url, extra_headers, limit, watch, attempt,
         });
         if (!timeout.waitForAttempt(watch, &attempt.done)) {
             watch.abandon();
@@ -131,3 +236,17 @@ pub fn encodePathSegment(allocator: std.mem.Allocator, s: []const u8) ![]const u
 // closing only from its reader states, and a request that dies before a response
 // head was parsed leaves that state `.ready`, so the pool would keep a socket the
 // peer had already closed and every retry would reissue on it.
+
+test "http_util: NO_PROXY entries match hosts, suffixes and ports" {
+    try std.testing.expect(entryMatches("example.com", "example.com", 443));
+    try std.testing.expect(entryMatches("example.com", "api.example.com", 443));
+    try std.testing.expect(entryMatches(".example.com", "api.example.com", 443));
+    try std.testing.expect(entryMatches("*.example.com", "api.example.com", 443));
+    try std.testing.expect(entryMatches("*", "anything.test", 80));
+    try std.testing.expect(!entryMatches("example.com", "notexample.com", 443));
+    try std.testing.expect(!entryMatches("example.com", "example.org", 443));
+    try std.testing.expect(entryMatches("example.com:8080", "example.com", 8080));
+    try std.testing.expect(!entryMatches("example.com:8080", "example.com", 443));
+    try std.testing.expect(entryMatches("https://example.com/path", "example.com", 443));
+    try std.testing.expect(entryMatches("[::1]", "[::1]", 80));
+}

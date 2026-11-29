@@ -1,6 +1,7 @@
 const std = @import("std");
 const assets = @import("assets.zig");
 const config = @import("config.zig");
+const http_util = @import("http_util.zig");
 const providers = @import("providers.zig");
 
 pub const InstallOpts = struct {
@@ -16,7 +17,7 @@ pub fn install(allocator: std.mem.Allocator, conf: *config.Config, env: std.proc
     // Process-lifetime and thread-safe: a stalled attempt can be abandoned while
     // still inside this client (see timeout.zig), so it is never torn down, and
     // its allocator must be safe to use from the attempt threads.
-    var client = std.http.Client{ .allocator = std.heap.smp_allocator };
+    var client = http_util.initClient(std.heap.smp_allocator);
     try client.ca_bundle.rescan(std.heap.smp_allocator);
 
     var provider = try providers.Provider.new(allocator, url, opts.provider);

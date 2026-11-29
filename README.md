@@ -19,10 +19,13 @@ zig build -Doptimize=ReleaseSafe        # binary at zig-out/bin/bin
 # cross-compile to Linux from anywhere
 zig build -Dtarget=x86_64-linux
 zig build -Dtarget=aarch64-linux
+
+# Android arm64 (no NDK needed; Zig bundles the sysroot)
+zig build -Dtarget=aarch64-linux-android -Doptimize=ReleaseSafe
 ```
 
-`zig build test` runs the unit test suite (config, providers, checksum, cli,
-assets, download, github, install, update).
+`zig build test` runs the unit test suite (config, providers, goinstall,
+checksum, cli, assets, download, http_util, github, install, update).
 
 On Windows you can also use `just install-zig` to fetch Zig 0.15.2 and
 `just build`.
@@ -85,6 +88,7 @@ bin install codeberg.org/mergiraf/mergiraf
 bin install releases.hashicorp.com/terraform
 bin install get.helm.sh/helm-v3.16.3-linux-amd64.tar.gz
 bin install goinstall://github.com/charmbracelet/glow
+bin install goinstall://github.com/googleapis/api-linter/v2/cmd/api-linter
 bin install docker://hashicorp/terraform
 ```
 
@@ -171,6 +175,12 @@ Auth tokens are read from the environment (same names as the reference):
 `GITLAB_TOKEN_<hostname>` for self-hosted), `CODEBERG_TOKEN`, and the GHES
 triple `GHES_BASE_URL`/`GHES_UPLOAD_URL`/`GHES_AUTH_TOKEN`.
 
+If neither `GITHUB_AUTH_TOKEN` nor `GITHUB_TOKEN` is set and the GitHub CLI is
+installed and logged in, its token is used
+(`gh auth token --hostname github.com`). GHES always keeps using
+`GHES_AUTH_TOKEN`. HTTP(S) requests honour `HTTP_PROXY`/`HTTPS_PROXY`/
+`ALL_PROXY` and `NO_PROXY`.
+
 ## Providers
 
 - **github** — release assets; `?filter=` glob over release tags supported
@@ -179,7 +189,12 @@ triple `GHES_BASE_URL`/`GHES_UPLOAD_URL`/`GHES_AUTH_TOKEN`.
 - **codeberg** — Gitea/Forgejo releases; self-hosted instances supported
 - **hashicorp** — `releases.hashicorp.com` (semver-aware latest)
 - **helm** — `get.helm.sh` (static platform matrix)
-- **goinstall** — builds a Go module via `go install module@version`
+- **goinstall** — runs `go install <path>@<ref>` into a private `GOBIN` and
+  reads the resolved version from the binary's build info. The path may point
+  inside a module (`…/cmd/<name>`), `go` resolves the containing module; the
+  ref defaults to `latest` and may be a tag, branch or commit, so `@main`
+  tracks the branch and `@v0.1.8` stays put. Your own `GOPATH/bin`/`GOBIN` is
+  untouched, and `GOPROXY`/`GOPRIVATE`/`GOFLAGS` are honoured.
 - **docker** — `docker://` images; installs a wrapper script that runs the
   image with the current directory mounted (the pull shells out to the
   `docker` CLI rather than the daemon SDK)
