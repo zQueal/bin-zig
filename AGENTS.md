@@ -224,8 +224,9 @@ For each sync:
 - A blocked Winsock receive cannot be cancelled from another thread, which is
   why stalled transfers are abandoned and retried rather than cancelled. Keep
   ownership/lifetime comments intact when editing `timeout.zig`.
-- On Windows, renaming over a running image fails; use the existing atomic
-  install path in `src/install.zig`.
+- On Windows, renaming over a running image fails; the install path in
+  `src/install.zig` stages `.new` and, on `AccessDenied`, delegates the swap to
+  a detached updater helper that runs after the owner exits.
 
 ### Preserve these advantages over upstream
 
@@ -327,16 +328,22 @@ both lists instead of dropping the protection.
 
 #### Updating a running Windows binary works
 
-- **Ours:** write `.new`, move the target to `.{name}.old`, rename into place
-  with rollback, then reclaim `.old`. An `.old` that cannot be removed (because
-  it is the running image) is stepped over as `.{name}.old.<n>`.
+- **Ours:** write `.new`, then move the target aside and rename into place.
+  Windows refuses to rename the mapped image of a running process with
+  `AccessDenied`, so when that rename fails the staged binary is copied to
+  `.{name}.updater.exe` and launched as a detached helper with the hidden
+  `--_finish-update` command. The helper retries the move until the owner
+  exits, then renames `.new` into place and cleans up the old/helper siblings.
+  A helper cannot run from `.new` itself: that file would be locked too.
 - **Upstream:** renames onto the running image and fails with `Access is
   denied`; elevation does not help because it is a sharing violation.
-- **Code:** `src/install.zig` (`saveToDisk`, `pickOldPath`).
+- **Code:** `src/install.zig` (`saveToDisk`, `scheduleFinish`, `finishUpdate`,
+  `pickOldPath`), `src/main.zig` (hidden command dispatch).
 - **Tests:** "saveToDisk: replaces a target whose .old sibling cannot be
   removed", "saveToDisk: reclaims the plain .old sibling when it can be
-  deleted".
-- **Do not:** replace it with a plain `rename`/`copyFile`/retry-with-sleep.
+  deleted"; end-to-end self-update verified with a local release server.
+- **Do not:** assume a running image can be renamed, or let the helper be the
+  file it is trying to replace.
 
 #### Unmanaged names get a clear error
 
@@ -538,10 +545,12 @@ Notes:
   version and matches the equivalent asset in the new release, which is why the
   asset naming scheme must not change.
 - Run the update from a normal shell. Elevation never helped with the Windows
-  sharing violation; the install path handles the running image by moving it
-  aside to `.bin.exe.old`. A `.old` that cannot be removed is stepped over as
-  `.bin.exe.old.<n>` and reclaimed later. If an update complains about
-  leftovers, look for `bin.exe.old*` siblings in the configured `default_path`.
+  sharing violation. The install path stages `.bin.exe.new`; when renaming the
+  running image aside fails, a detached `.bin.exe.updater.exe` copies the
+  staged binary, waits for `bin` to exit and finishes the swap. `bin -v` may
+  still show the old version for a moment after the command returns. The next
+  update reclaims the helper/`.old` siblings; stale files can be deleted
+  manually once `bin` is not running.
 - To test a release, publish a higher version first, then run
   `bin.exe update bin.exe` and confirm `bin.exe -v` and `bin list` show it.
 

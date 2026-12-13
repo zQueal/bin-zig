@@ -4,6 +4,10 @@ const config = @import("config.zig");
 const http_util = @import("http_util.zig");
 const providers = @import("providers.zig");
 
+/// Hidden command used by the Windows self-update helper. It is never shown
+/// in help and is only accepted as the first argument.
+pub const finish_flag = "--_finish-update";
+
 pub const InstallOpts = struct {
     force: bool = false,
     all: bool = false,
@@ -104,6 +108,14 @@ pub fn saveToDisk(allocator: std.mem.Allocator, env: std.process.EnvMap, name: [
         }
         std.log.debug("Overwrite flag set, moving {s} to {s}", .{ epath, old_path });
         std.fs.cwd().rename(epath, old_path) catch |err| {
+            // Windows does not allow renaming the mapped image of a running
+            // process, so a binary cannot replace itself in-process. Keep the
+            // target intact, finish after this process exits in a helper, and
+            // report success now (see scheduleFinish/finishUpdate).
+            if (@import("builtin").os.tag == .windows and err == error.AccessDenied) {
+                try scheduleFinish(allocator, epath, new_path, old_path);
+                return hash;
+            }
             std.fs.cwd().deleteFile(new_path) catch {};
             return err;
         };
@@ -124,6 +136,65 @@ pub fn saveToDisk(allocator: std.mem.Allocator, env: std.process.EnvMap, name: [
     std.fs.cwd().deleteFile(old_path) catch {};
 
     return hash;
+}
+
+/// Copies the staged binary under a different name and launches it as a
+/// detached helper. The helper waits for this process to release the running
+/// image and then performs the rename into place; it cannot be the `.new`
+/// file itself, because a helper running from that path would be locked too.
+fn scheduleFinish(allocator: std.mem.Allocator, epath: []const u8, new_path: []const u8, old_path: []const u8) !void {
+    const dir = std.fs.path.dirname(epath) orelse ".";
+    const base = std.fs.path.basename(epath);
+    const helper = try std.fmt.allocPrint(allocator, "{s}{c}.{s}.updater.exe", .{ dir, std.fs.path.sep, base });
+
+    std.fs.cwd().deleteFile(helper) catch {};
+    try std.fs.cwd().copyFile(new_path, std.fs.cwd(), helper, .{});
+
+    const child = try allocator.create(std.process.Child);
+    child.* = std.process.Child.init(&[_][]const u8{
+        helper, finish_flag, epath, new_path, old_path, helper,
+    }, allocator);
+    child.stdin_behavior = .Ignore;
+    child.stdout_behavior = .Ignore;
+    child.stderr_behavior = .Ignore;
+    try child.spawn();
+    // No wait(): the helper deliberately outlives this process. The Child is
+    // allocated from the process-lifetime arena and its handle is left open.
+    std.log.info("Scheduled completion of the update for {s}", .{epath});
+}
+
+/// Helper entry point, invoked as `<updater>.exe --_finish-update <target>
+/// <new> <old> <helper>`. Waiting is done by retrying the rename: the moment
+/// the owner process exits, the running image can be moved aside.
+pub fn finishUpdate(allocator: std.mem.Allocator, args: []const []const u8) !void {
+    if (args.len != 4) return error.InvalidArgument;
+    const epath = args[0];
+    const new_path = args[1];
+    const old_path = args[2];
+    const helper = args[3];
+
+    const max_waits: usize = 600; // 60 seconds at 100ms per retry
+    var waits: usize = 0;
+    while (true) {
+        if (std.fs.cwd().rename(epath, old_path)) break else |err| {
+            if (err == error.AccessDenied and waits < max_waits) {
+                waits += 1;
+                std.Thread.sleep(100 * std.time.ns_per_ms);
+                continue;
+            }
+            return err;
+        }
+    }
+
+    std.fs.cwd().rename(new_path, epath) catch |err| {
+        std.fs.cwd().rename(old_path, epath) catch {};
+        return err;
+    };
+    std.fs.cwd().deleteFile(old_path) catch {};
+    // A running image cannot delete itself on Windows; the next update
+    // reclaims the helper name in scheduleFinish above.
+    std.fs.cwd().deleteFile(helper) catch {};
+    _ = allocator;
 }
 
 /// Picks the sibling `epath` is moved aside to: the plain ".old" when it can be

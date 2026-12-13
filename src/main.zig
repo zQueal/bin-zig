@@ -96,6 +96,9 @@ fn run(allocator: std.mem.Allocator, env: std.process.EnvMap, args: []const []co
         try filtered.append(allocator, a);
     }
     const argv = filtered.items;
+    if (argv.len > 0 and std.mem.eql(u8, argv[0], install_cmd.finish_flag)) {
+        return install_cmd.finishUpdate(allocator, argv[1..]);
+    }
     cli.debug_enabled = debug;
     if (debug) std.log.info("debug logs enabled, version: {s}", .{version_string});
 

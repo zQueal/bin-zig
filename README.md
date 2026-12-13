@@ -216,13 +216,15 @@ installed and logged in, its token is used
   that ignore ranges fall back to one streamed request. Multi-binary updates
   suppress the per-chunk terminal redraw so progress lines do not interleave.
   The reference buffers every release in a single in-memory request.
-- Updating a binary that is still running (never upstreamed): the file being
-  replaced is moved to `.{name}.old` first, and Windows refuses to rename onto
-  that sibling while it is still the running image — so a second `bin update`
-  died with `Access is denied`. That is a sharing violation rather than a
-  permission one, which is why running from an elevated shell never helped. A
-  `.old` that cannot be removed is now stepped over as `.{name}.old.<n>` and
-  reclaimed by a later update; the reference aborts in that situation.
+- Updating a binary that is still running: Windows will not rename a mapped
+  image, so moving the running `bin.exe` aside fails with `Access is denied`
+  (a sharing violation, which is why elevation never helped). When that
+  rename fails, the staged binary is copied to `.{name}.updater.exe` and
+  launched as a detached helper; once `bin` exits, the helper moves the new
+  file into place and reclaims the old files. The update command reports
+  success as soon as the helper is scheduled, so a `bin -v` run immediately
+  afterward can still show the old version for a moment. The reference aborts
+  in this situation.
 - Release assets that explicitly name another OS are not candidates. The
   reference scores `darwin` as compatible on Windows because it contains the
   `win` keyword, so a repository that stopped publishing Windows builds (for
