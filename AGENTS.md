@@ -559,8 +559,6 @@ Notes:
 - Conventional Commit subjects (`feat:`, `fix:`, `chore:`, `test:`) under 72
   characters, imperative mood. Body explains why and user-visible impact;
   mention upstream PR/issue numbers when syncing.
-- Keep the attribution footer used by the current agent harness (the history
-  contains `💘 Generated with Crush` / `Assisted-by: ...`).
 - Update `README.md` in the same commit when behaviour, flags, providers, build
   steps, or the synced upstream version change.
 - Update the **Last synced upstream tag** line in this file whenever a sync
