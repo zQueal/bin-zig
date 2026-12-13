@@ -217,6 +217,10 @@ For each sync:
   `clientFor`'s bypass client process-lifetime like the others.
 - TLS handshakes on one shared client race in 0.15.2; parallel update checks
   use one client per worker.
+- A client copied with a shallow `ca_bundle` must not rescan it: `Bundle` owns
+  growable buffers, so lazy rescans in several threads corrupt them (Linux
+  panics inside `mremap`). Use `http_util.shareCerts` after a single
+  `ensureCerts`; the shared bundle is read-only afterwards.
 - `std.zip` flate rebasing can panic when extracting zip/gz archives; see the
   workaround around `src/assets.zig` and keep it when touching extraction.
 - bzip2 was removed from the 0.15 std library; decompression shells out to

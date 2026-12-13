@@ -25,10 +25,32 @@ pub fn initClient(allocator: std.mem.Allocator) std.http.Client {
 /// returned client still fail in the usual way if TLS is actually needed.
 pub fn initClientWithCerts(allocator: std.mem.Allocator) std.http.Client {
     var client = initClient(allocator);
-    client.ca_bundle.rescan(allocator) catch |err| {
+    ensureCerts(&client) catch |err| {
         std.log.debug("could not load the system certificate bundle: {s}", .{@errorName(err)});
     };
     return client;
+}
+
+/// Loads the client's CA bundle at most once, using the same lock the std HTTP
+/// client uses for its own lazy rescan. Necessary before a bundle is shared
+/// with other clients: `Bundle` contains ArrayLists, so a shallow copy plus a
+/// lazy rescan in each copy would resize the same buffer from several threads.
+pub fn ensureCerts(client: *std.http.Client) !void {
+    if (!@atomicLoad(bool, &client.next_https_rescan_certs, .acquire)) return;
+    client.ca_bundle_mutex.lock();
+    defer client.ca_bundle_mutex.unlock();
+    if (!client.next_https_rescan_certs) return;
+    try client.ca_bundle.rescan(client.allocator);
+    @atomicStore(bool, &client.next_https_rescan_certs, false, .release);
+}
+
+/// Gives `dest` the same CA bundle as `source`, without letting `dest` rescan
+/// it later. The bundle is shared read-only; use this whenever several clients
+/// operate in parallel, never a bare `dest.ca_bundle = source.ca_bundle`.
+pub fn shareCerts(source: *std.http.Client, dest: *std.http.Client) !void {
+    try ensureCerts(source);
+    dest.ca_bundle = source.ca_bundle;
+    @atomicStore(bool, &dest.next_https_rescan_certs, false, .release);
 }
 
 /// Returns a client that bypasses the configured proxy when the URL matches
@@ -43,7 +65,7 @@ pub fn clientFor(allocator: std.mem.Allocator, client: *std.http.Client, url: []
     bypass.* = .{ .allocator = std.heap.smp_allocator };
     // Share the caller's (already rescanned) certificate bundle instead of
     // paying for another rescan on every bypassed host.
-    bypass.ca_bundle = client.ca_bundle;
+    shareCerts(client, bypass) catch {};
     return bypass;
 }
 
@@ -272,4 +294,15 @@ test "http_util: NO_PROXY entries match hosts, suffixes and ports" {
     try std.testing.expect(!entryMatches("example.com:8080", "example.com", 443));
     try std.testing.expect(entryMatches("https://example.com/path", "example.com", 443));
     try std.testing.expect(entryMatches("[::1]", "[::1]", 80));
+}
+
+test "http_util: a shared certificate bundle is never rescanned by its copy" {
+    var source = std.http.Client{ .allocator = std.heap.smp_allocator };
+    var copy = std.http.Client{ .allocator = std.heap.smp_allocator };
+    // Pretend the source bundle was already loaded; the certificate store is
+    // not readable in every test environment.
+    @atomicStore(bool, &source.next_https_rescan_certs, false, .release);
+
+    try shareCerts(&source, &copy);
+    try std.testing.expect(!@atomicLoad(bool, &copy.next_https_rescan_certs, .acquire));
 }

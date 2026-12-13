@@ -326,9 +326,21 @@ fn downloadStreaming(allocator: std.mem.Allocator, client: *std.http.Client, url
 fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info: DownloadInfo, file: std.fs.File, watch: *timeout.Watch, options: DownloadOptions) !void {
     std.log.info("Starting parallel download of {s} ({} threads, {d} bytes)...", .{ info.final_url, options.threads, info.size });
 
+    // The chunk clients below get a shallow copy of this bundle. For HTTPS,
+    // load it once here so none of them tries a lazy rescan while the others
+    // are reading the same buffer (that race panics inside mremap on Linux).
+    // Plain HTTP needs no certificates at all.
+    const is_https = std.mem.startsWith(u8, info.final_url, "https://");
+    if (is_https) http_util.ensureCerts(client) catch |err| {
+        std.log.err("Failed to load certificate bundle for '{s}': {s}", .{ info.final_url, @errorName(err) });
+        return error.CertificateBundleLoadFailure;
+    };
+
     const chunk_size = (info.size + options.threads - 1) / options.threads;
     var threads = try allocator.alloc(std.Thread, options.threads);
     defer allocator.free(threads);
+    var spawned: usize = 0;
+    errdefer for (threads[0..spawned]) |t| t.join();
 
     var contexts = try allocator.alloc(Context, options.threads);
     defer allocator.free(contexts);
@@ -361,7 +373,10 @@ fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info
         // A fresh client per chunk avoids the TLS race, but it must still
         // honour the same proxy bypass as the probe and streaming requests.
         http_util.applyNoProxy(allocator, &clients[i], info.final_url);
-        clients[i].ca_bundle = client.ca_bundle;
+        if (is_https) http_util.shareCerts(client, &clients[i]) catch |err| {
+            std.log.err("Failed to load certificate bundle for '{s}': {s}", .{ info.final_url, @errorName(err) });
+            return error.CertificateBundleLoadFailure;
+        };
         contexts[i] = .{
             .client = &clients[i],
             .allocator = allocator,
@@ -378,10 +393,10 @@ fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info
         };
 
         threads[i] = try std.Thread.spawn(.{}, downloadChunk, .{&contexts[i]});
+        spawned += 1;
     }
-    // Any `try` in the reporter below must not return while chunk threads still
-    // point into the contexts/clients/file that their defers release.
-    errdefer for (threads) |t| t.join();
+    // Any `try` from here on must not return while chunk threads still point
+    // into the contexts/clients/file that their defers release.
 
     if (options.show_progress) {
         // Reporter loop. Suppressed when several binaries download at once:
