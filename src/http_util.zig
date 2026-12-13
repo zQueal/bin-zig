@@ -18,6 +18,19 @@ pub fn initClient(allocator: std.mem.Allocator) std.http.Client {
     return client;
 }
 
+/// Like initClient, but also loads the system certificate bundle. A machine can
+/// deny access to its certificate store (restricted accounts, sandboxes), and a
+/// missing bundle must not abort commands that never make a TLS request — for
+/// example `bin update` with every binary excluded. Requests made with the
+/// returned client still fail in the usual way if TLS is actually needed.
+pub fn initClientWithCerts(allocator: std.mem.Allocator) std.http.Client {
+    var client = initClient(allocator);
+    client.ca_bundle.rescan(allocator) catch |err| {
+        std.log.debug("could not load the system certificate bundle: {s}", .{@errorName(err)});
+    };
+    return client;
+}
+
 /// Returns a client that bypasses the configured proxy when the URL matches
 /// NO_PROXY. A dedicated client is created for the bypassed host and kept for
 /// the life of the process, because an abandoned request may still be inside
@@ -32,6 +45,16 @@ pub fn clientFor(allocator: std.mem.Allocator, client: *std.http.Client, url: []
     // paying for another rescan on every bypassed host.
     bypass.ca_bundle = client.ca_bundle;
     return bypass;
+}
+
+/// Clears the configured proxies on a fresh client when `url` matches
+/// NO_PROXY. Unlike `clientFor`, this mutates a client owned by the caller —
+/// used when each parallel chunk needs its own client, but the same bypass
+/// decision as every other request.
+pub fn applyNoProxy(allocator: std.mem.Allocator, client: *std.http.Client, url: []const u8) void {
+    if (!noProxyMatch(allocator, url)) return;
+    client.http_proxy = null;
+    client.https_proxy = null;
 }
 
 fn noProxyMatch(allocator: std.mem.Allocator, url: []const u8) bool {

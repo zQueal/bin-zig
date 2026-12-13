@@ -274,16 +274,28 @@ both lists instead of dropping the protection.
 - **Do not:** turn the classification back into an allowlist; names the stdlib
   adds for the same situation would abort a run again.
 
-#### Version checks run in parallel
+#### Update checks, downloads and installs run in parallel
 
-- **Ours:** `bin update` checks up to 10 binaries at once, with one HTTP client
-  per worker because concurrent TLS handshakes on a shared 0.15.2 client race.
-  Wall time is bounded by the slowest batch, not the sum of all repositories.
-- **Upstream:** `cmd/update.go` still carries the TODO for this and checks
-  sequentially.
-- **Code:** `src/update.zig` (`default_update_parallelism`, `checkWorker`).
-- **Do not:** collapse the pool back into a sequential loop or share one
-  `std.http.Client` across workers.
+- **Ours:** `bin update` checks up to 10 binaries at once and then fetches,
+  installs and records up to 10 at once, with one HTTP client per worker because
+  concurrent TLS handshakes on a shared 0.15.2 client race. Large assets are
+  additionally split into range chunks (4 by default), each with its own client
+  and watchdog. Wall time is bounded by the slowest batch, not the sum of all
+  repositories and transfers. Config writes and final "Done updating" lines are
+  serialized on the caller thread in config order; without
+  `--continue-on-error`, a failure stops workers from claiming new jobs.
+- **Upstream:** `cmd/update.go` still carries the TODO for parallel checks,
+  downloads sequentially and buffers each release in memory.
+- **Code:** `src/update.zig` (`default_update_parallelism`, `runParallel`,
+  `checkWorker`, `updateWorker`), `src/download.zig` (`downloadParallel`,
+  `downloadToMemory`), `src/assets.zig` / `src/providers.zig`
+  (`quiet_download`).
+- **Tests:** "update: the worker pool claims every job and runs them
+  concurrently", "downloadToMemory fetches range chunks in parallel",
+  "chunk reads keep the attempt watchdog alive while moving".
+- **Do not:** collapse either pool into a sequential loop, share one
+  `std.http.Client` across workers or chunks, or move config writes into
+  workers (the map and JSON file are not thread-safe).
 
 #### Asset selection rejects another OS
 
@@ -346,14 +358,15 @@ both lists instead of dropping the protection.
 - **Do not:** remove them as unknown commands, drop them from the command list
   and completion in `src/main.zig`, or delete the Justfile target.
 
-#### Kept on purpose although not active
+#### Range-chunk downloads are on the active path
 
-- `src/download.zig` also contains a range-chunk downloader (`download`,
-  `downloadOnce`, `downloadParallel`) with per-chunk progress and watchdogs.
-  The current install/update path buffers releases in memory via
-  `downloadToMemory`, so it is not on the hot path. Keep it compiling; if a
-  future sync starts streaming releases to disk, wire it in instead of
-  deleting it.
+- `src/download.zig` uses `downloadParallel` for releases at least
+  `min_parallel_size` (5 MB by default) when a range probe returns 206, with
+  per-chunk progress and watchdogs. `downloadToMemory` streams to a uniquely
+  named temporary file and reads it back, so the asset pipeline keeps its
+  in-memory decompression while the transfer itself runs in parallel. A server
+  that answers the probe with 200 falls back to one streamed request. Keep the
+  probe, the per-chunk clients and the watchdogs when touching this path.
 
 #### These look like divergences but are upstream parity
 

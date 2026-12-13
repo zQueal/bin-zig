@@ -23,6 +23,7 @@ pub const FetchOpts = struct {
     previous_asset: []const u8 = "",
     previous_version: []const u8 = "",
     auto_select_previous: bool = false,
+    quiet_download: bool = false,
 };
 
 pub const File = struct {
@@ -186,6 +187,7 @@ fn fetchGitHubLike(
         .preferred_version = opts.previous_version,
         .current_version = release.version,
         .auto_select_previous = opts.auto_select_previous,
+        .quiet_download = opts.quiet_download,
     };
     var filter = assets.Filter.init(&fopts);
     const gf = try filter.filterAssets(allocator, release.repo_name, release.assets);
@@ -232,6 +234,7 @@ fn fetchHttpRelease(
         .preferred_version = opts.previous_version,
         .current_version = release.version,
         .auto_select_previous = opts.auto_select_previous,
+        .quiet_download = opts.quiet_download,
     };
     var filter = assets.Filter.init(&fopts);
     const gf = try filter.filterAssets(allocator, id, release.assets);

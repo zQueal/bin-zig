@@ -204,9 +204,18 @@ installed and logged in, its token is used
 - The update bug fixed here (never upstreamed): `user/repo@tag` URLs no longer
   break `bin update` — the tag is split from the repo with the *last* `@`, and
   short/domain/full URL forms all round-trip correctly.
-- Version checks run in parallel (up to 10 at a time), so `bin update` on a
-  large config waits for the slowest batch instead of every repository in turn;
-  the reference still checks sequentially.
+- Checks, downloads and installs run in parallel (up to 10 binaries at once),
+  so `bin update` on a large config waits for the slowest batch instead of
+  every repository and transfer in turn. Each worker has its own HTTP client
+  (concurrent TLS handshakes on one Zig 0.15.2 client race), config writes are
+  serialized in config order, and without `-c/--continue-on-error` a failure
+  stops workers from claiming new jobs. The reference still checks and
+  downloads sequentially.
+- Assets of at least 5 MB are downloaded in four range chunks when the server
+  supports ranges, with one client and inactivity watchdog per chunk; servers
+  that ignore ranges fall back to one streamed request. Multi-binary updates
+  suppress the per-chunk terminal redraw so progress lines do not interleave.
+  The reference buffers every release in a single in-memory request.
 - Updating a binary that is still running (never upstreamed): the file being
   replaced is moved to `.{name}.old` first, and Windows refuses to rename onto
   that sibling while it is still the running image — so a second `bin update`

@@ -17,8 +17,7 @@ pub fn install(allocator: std.mem.Allocator, conf: *config.Config, env: std.proc
     // Process-lifetime and thread-safe: a stalled attempt can be abandoned while
     // still inside this client (see timeout.zig), so it is never torn down, and
     // its allocator must be safe to use from the attempt threads.
-    var client = http_util.initClient(std.heap.smp_allocator);
-    try client.ca_bundle.rescan(std.heap.smp_allocator);
+    var client = http_util.initClientWithCerts(std.heap.smp_allocator);
 
     var provider = try providers.Provider.new(allocator, url, opts.provider);
     std.log.debug("Using provider '{s}' for '{s}'", .{ provider.getID(), url });

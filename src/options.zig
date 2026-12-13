@@ -1,5 +1,10 @@
 const std = @import("std");
 
+// Parallel update workers can reach an asset picker at the same time. Two
+// menus (and two reads from one stdin) would interleave, so the whole
+// question-and-answer exchange is serialized here.
+var interaction_mutex: std.Thread.Mutex = .{};
+
 fn stdoutWriter() std.fs.File.Writer {
     var buf: [1]u8 = undefined;
     return std.fs.File.stdout().writer(&buf);
@@ -26,6 +31,8 @@ pub fn select(msg: []const u8, opts: []const []const u8) ![]const u8 {
 pub fn selectWithDefault(msg: []const u8, opts: []const []const u8, default_idx: ?usize) ![]const u8 {
     const allocator = std.heap.page_allocator;
     if (opts.len == 1) return opts[0];
+    interaction_mutex.lock();
+    defer interaction_mutex.unlock();
 
     var out_buf: [1]u8 = undefined;
     var out = std.fs.File.stdout().writer(&out_buf);
@@ -75,6 +82,8 @@ pub fn selectWithDefault(msg: []const u8, opts: []const []const u8, default_idx:
 pub fn selectCustom(msg: []const u8, opts: []const []const u8) ![]const u8 {
     const allocator = std.heap.page_allocator;
     if (opts.len == 1) return opts[0];
+    interaction_mutex.lock();
+    defer interaction_mutex.unlock();
 
     var out_buf: [1]u8 = undefined;
     var out = std.fs.File.stdout().writer(&out_buf);

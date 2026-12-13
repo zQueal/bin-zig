@@ -7,17 +7,30 @@ const utils = @import("utils.zig");
 pub const DownloadOptions = struct {
     threads: u32 = 4,
     min_parallel_size: u64 = 5 * 1024 * 1024, // 5MB
+    /// Provider-specific headers (auth tokens, etc.) used by every request.
+    extra_headers: []const std.http.Header = &.{},
+    /// Chunk progress redraws the terminal; disable it when several binaries
+    /// transfer at once so their progress lines cannot interleave.
+    show_progress: bool = true,
 };
 
 const Context = struct {
     client: *std.http.Client,
+    allocator: std.mem.Allocator,
     url: []const u8,
     file: std.fs.File,
     start: u64,
     end: u64,
     id: u32,
+    extra_headers: []const std.http.Header,
+    range_buf: [128]u8 = undefined,
     progress: *std.atomic.Value(u64),
     failed: *std.atomic.Value(bool),
+    fallback: *std.atomic.Value(bool),
+    /// The attempt-wide watchdog: chunk reads keep it alive so a long but
+    /// moving transfer is not mistaken for an idle one by download()'s retry
+    /// loop (see timeout.zig).
+    outer_watch: *timeout.Watch,
 };
 
 const DownloadInfo = struct {
@@ -36,21 +49,6 @@ const DownloadInfo = struct {
 // caller's arena and is never reused, because an abandoned attempt keeps writing
 // into it.
 // ---------------------------------------------------------------------------
-
-const MemoryAttempt = struct {
-    value: []const u8 = &.{},
-    err: ?anyerror = null,
-    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-
-    fn entry(allocator: std.mem.Allocator, client: *std.http.Client, url: []const u8, extra_headers: []const std.http.Header, watch: *timeout.Watch, self: *MemoryAttempt) void {
-        self.value = downloadToMemoryOnce(allocator, client, url, extra_headers, watch) catch |err| {
-            self.err = err;
-            self.done.store(true, .release);
-            return;
-        };
-        self.done.store(true, .release);
-    }
-};
 
 const FileAttempt = struct {
     err: ?anyerror = null,
@@ -104,7 +102,7 @@ pub fn download(allocator: std.mem.Allocator, client: *std.http.Client, url: []c
 }
 
 fn downloadOnce(allocator: std.mem.Allocator, client: *std.http.Client, url: []const u8, dest_path: []const u8, options: DownloadOptions, watch: *timeout.Watch) !void {
-    const info = fetchDownloadInfo(allocator, client, url, watch) catch |err| {
+    const info = fetchDownloadInfo(allocator, client, url, options.extra_headers, watch) catch |err| {
         std.log.err("Failed to fetch download info for '{s}': {}", .{ url, err });
         return err;
     };
@@ -117,119 +115,88 @@ fn downloadOnce(allocator: std.mem.Allocator, client: *std.http.Client, url: []c
     defer file.close();
 
     if (info.supports_ranges and info.size >= options.min_parallel_size and options.threads > 1) {
-        try downloadParallel(allocator, client, info, file, options);
+        try downloadParallel(allocator, client, info, file, watch, options);
     } else {
-        try downloadStreaming(allocator, client, info.final_url, file, watch);
+        try downloadStreaming(allocator, client, info.final_url, file, watch, options);
     }
 }
 
-/// Downloads a URL fully into memory (used by the asset pipeline, mirroring
-/// the reference implementation which buffers downloads in memory). The
-/// transfer is retried when it stops mid-flight, and one that goes silent for
-/// longer than `--timeout` is given up on instead of blocking forever.
-pub fn downloadToMemory(allocator: std.mem.Allocator, client: *std.http.Client, url: []const u8, extra_headers: []const std.http.Header) ![]const u8 {
-    var label_buf: [512]u8 = undefined;
-    const label = timeout.label(&label_buf, "downloading", url);
-    var retrier = timeout.Retrier{ .label = label };
-    while (true) {
-        const attempt = try allocator.create(MemoryAttempt);
-        attempt.* = .{};
-        const watch = try allocator.create(timeout.Watch);
-        watch.* = .{};
-        watch.begin(label);
+/// Downloads a URL fully into memory for the asset pipeline. Releases are still
+/// buffered in memory for decompressing, but the transfer itself now goes to a
+/// temporary file first: that activates the range-chunk downloader for larger
+/// assets, so several binaries (and the chunks within one binary) transfer at
+/// once. Retries, inactivity watchdogs and provider headers are unchanged.
+pub fn downloadToMemory(allocator: std.mem.Allocator, client: *std.http.Client, url: []const u8, options: DownloadOptions) ![]const u8 {
+    const tmp_name = try std.fmt.allocPrint(allocator, ".bin_download_{d}_{d}", .{ std.time.nanoTimestamp(), temp_counter.fetchAdd(1, .monotonic) });
+    const tmp_path = try std.fs.path.join(allocator, &[_][]const u8{ try tempDir(allocator), tmp_name });
+    defer std.fs.cwd().deleteFile(tmp_path) catch {};
 
-        const thread = try std.Thread.spawn(.{}, MemoryAttempt.entry, .{
-            std.heap.smp_allocator, client, url, extra_headers, watch, attempt,
-        });
-        if (!timeout.waitForAttempt(watch, &attempt.done)) {
-            watch.abandon();
-            thread.detach();
-            if (retrier.shouldRetry(error.Stalled)) continue;
-            return error.Stalled;
-        }
-        thread.join();
-        watch.end();
+    try download(allocator, client, url, tmp_path, options);
 
-        if (attempt.err) |err| {
-            if (retrier.shouldRetry(err)) continue;
-            return err;
-        }
-        return attempt.value;
-    }
+    const file = try std.fs.openFileAbsolute(tmp_path, .{});
+    defer file.close();
+    const size = (try file.stat()).size;
+    const data = try allocator.alloc(u8, @intCast(size));
+    _ = try file.readAll(data);
+    return data;
 }
 
-fn downloadToMemoryOnce(allocator: std.mem.Allocator, client: *std.http.Client, url: []const u8, extra_headers: []const std.http.Header, watch: *timeout.Watch) ![]const u8 {
-    const req_client = http_util.clientFor(allocator, client, url);
-    const uri = try std.Uri.parse(url);
-    var req = try req_client.request(.GET, uri, .{
-        .redirect_behavior = @enumFromInt(5),
-        .extra_headers = extra_headers,
-        .headers = .{
-            .user_agent = .{ .override = "bin-cli" },
-            .connection = .{ .override = "close" },
-        },
-    });
-    defer req.deinit();
-    watch.trackRequest(&req);
-    try req.sendBodiless();
+var temp_counter: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
 
-    var head_buf: [2048]u8 = undefined;
-    var resp = try req.receiveHead(&head_buf);
-    watch.trackRequest(&req); // a redirect swapped in a new connection
-    if (resp.head.status != .ok) return error.DownloadFailed;
-
-    var decompress_buf: [std.compress.flate.max_window_len]u8 = undefined;
-    var decompress: std.http.Decompress = undefined;
-    var transfer_buffer: [8192]u8 = undefined;
-    var reader = resp.readerDecompressing(&transfer_buffer, &decompress, &decompress_buf);
-
-    const total_size = resp.head.content_length orelse 0;
-    var bar = cli.ProgressBar.init(total_size);
-
-    var list = std.ArrayList(u8).empty;
-    errdefer list.deinit(allocator);
-
-    var buf: [16384]u8 = undefined;
-    if (total_size > 0) {
-        // Known length: never read past the end (0.15.x contentLengthStream
-        // panics on post-EOF reads).
-        while (list.items.len < total_size) {
-            const want = @min(buf.len, total_size - list.items.len);
-            const n = try reader.readSliceShort(buf[0..want]);
-            if (n == 0) return error.DownloadFailed; // premature EOF
-            watch.touch();
-            try list.appendSlice(allocator, buf[0..n]);
-            bar.update(list.items.len);
+/// A genuinely absolute scratch directory: `bin` is often launched from a
+/// directory it cannot write, and `std.fs.path.resolve` only canonicalizes
+/// relative paths (it does not prepend the cwd).
+fn tempDir(allocator: std.mem.Allocator) ![]const u8 {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) {
+        if (std.process.getEnvVarOwned(allocator, "TEMP") catch null) |dir| {
+            if (std.fs.path.isAbsolute(dir) and dirWritable(allocator, dir)) return dir;
         }
-    } else {
-        while (true) {
-            const n = try reader.readSliceShort(&buf);
-            if (n == 0) break;
-            watch.touch();
-            try list.appendSlice(allocator, buf[0..n]);
-            bar.update(list.items.len);
+        if (std.process.getEnvVarOwned(allocator, "TMP") catch null) |dir| {
+            if (std.fs.path.isAbsolute(dir) and dirWritable(allocator, dir)) return dir;
         }
-        // An interrupted socket can read as a clean EOF, which here would
-        // otherwise look like a successful (truncated) download.
-        if (watch.stalled()) return error.Stalled;
+    } else if (std.process.getEnvVarOwned(allocator, "TMPDIR") catch null) |dir| {
+        if (std.fs.path.isAbsolute(dir) and dirWritable(allocator, dir)) return dir;
     }
-    bar.finish(list.items.len);
-    return list.toOwnedSlice(allocator);
+    return std.fs.cwd().realpathAlloc(allocator, ".");
+}
+
+fn dirWritable(allocator: std.mem.Allocator, dir: []const u8) bool {
+    const name = std.fmt.allocPrint(allocator, ".bin_probe_{d}", .{std.time.nanoTimestamp()}) catch return false;
+    const path = std.fs.path.join(allocator, &[_][]const u8{ dir, name }) catch return false;
+    const file = std.fs.createFileAbsolute(path, .{ .exclusive = true }) catch return false;
+    file.close();
+    std.fs.cwd().deleteFile(path) catch {};
+    return true;
 }
 
 const max_memory_download = 4 * 1024 * 1024 * 1024; // 4GB
 
-fn fetchDownloadInfo(allocator: std.mem.Allocator, client: *std.http.Client, url: []const u8, watch: *timeout.Watch) !DownloadInfo {
+fn fetchDownloadInfo(allocator: std.mem.Allocator, client: *std.http.Client, url: []const u8, extra_headers: []const std.http.Header, watch: *timeout.Watch) !DownloadInfo {
     const req_client = http_util.clientFor(allocator, client, url);
     const uri = std.Uri.parse(url) catch |err| {
         std.log.err("Failed to parse URL '{s}': {}", .{ url, err });
         return err;
     };
+
+    // Probe with a tiny range. A 206 proves the server honours Range and gives
+    // the true total size in Content-Range; a 200 means the transfer must fall
+    // back to a single streamed request. Asking for identity encoding keeps the
+    // bytes on disk identical to the artefact (a transparent gzip would corrupt
+    // a zip/tar that is about to be unpacked).
+    var range_buf: [64]u8 = undefined;
+    const range = std.fmt.bufPrint(&range_buf, "bytes=0-1", .{}) catch unreachable;
+    const probe_headers = try allocator.alloc(std.http.Header, extra_headers.len + 1);
+    defer allocator.free(probe_headers);
+    @memcpy(probe_headers[0..extra_headers.len], extra_headers);
+    probe_headers[extra_headers.len] = .{ .name = "Range", .value = range };
     var req = req_client.request(.GET, uri, .{
         .redirect_behavior = @enumFromInt(5),
+        .extra_headers = probe_headers,
         .headers = .{
             .user_agent = .{ .override = "bin-zig-cli" },
             .connection = .{ .override = "close" },
+            .accept_encoding = .{ .override = "identity" },
         },
     }) catch |err| {
         std.log.err("Failed to create HTTP request for '{s}': {}", .{ url, err });
@@ -246,7 +213,7 @@ fn fetchDownloadInfo(allocator: std.mem.Allocator, client: *std.http.Client, url
     };
     watch.trackRequest(&req);
 
-    if (resp.head.status != .ok) {
+    if (resp.head.status != .ok and resp.head.status != .partial_content) {
         std.log.err("HTTP request failed with status {}", .{@intFromEnum(resp.head.status)});
         return error.DownloadFailed;
     }
@@ -258,20 +225,22 @@ fn fetchDownloadInfo(allocator: std.mem.Allocator, client: *std.http.Client, url
         size = cl;
     }
 
-    var supports_ranges = false;
-    // Iterate over headers in resp.head.bytes
+    // The probe decides range support: Accept-Ranges alone is not enough, some
+    // servers advertise it and still answer Range requests with the full body.
+    const supports_ranges = resp.head.status == .partial_content;
     var it = std.mem.splitSequence(u8, resp.head.bytes, "\r\n");
     _ = it.next(); // Skip status line
     while (it.next()) |line| {
         if (line.len == 0) break;
         var line_it = std.mem.splitScalar(u8, line, ':');
         const name = line_it.next() orelse continue;
-        if (std.ascii.eqlIgnoreCase(name, "accept-ranges")) {
+        if (std.ascii.eqlIgnoreCase(name, "content-range")) {
             const val = std.mem.trim(u8, line_it.rest(), " \t");
-            if (std.mem.eql(u8, val, "bytes")) supports_ranges = true;
+            if (std.mem.lastIndexOfScalar(u8, val, '/')) |slash| {
+                size = std.fmt.parseInt(u64, val[slash + 1 ..], 10) catch size;
+            }
         }
     }
-
     return .{
         .final_url = final_url,
         .size = size,
@@ -279,14 +248,16 @@ fn fetchDownloadInfo(allocator: std.mem.Allocator, client: *std.http.Client, url
     };
 }
 
-fn downloadStreaming(allocator: std.mem.Allocator, client: *std.http.Client, url: []const u8, file: std.fs.File, watch: *timeout.Watch) !void {
+fn downloadStreaming(allocator: std.mem.Allocator, client: *std.http.Client, url: []const u8, file: std.fs.File, watch: *timeout.Watch, options: DownloadOptions) !void {
     const req_client = http_util.clientFor(allocator, client, url);
     const uri = try std.Uri.parse(url);
     var req = try req_client.request(.GET, uri, .{
         .redirect_behavior = @enumFromInt(5),
+        .extra_headers = options.extra_headers,
         .headers = .{
             .user_agent = .{ .override = "bin-zig-cli" },
             .connection = .{ .override = "close" },
+            .accept_encoding = .{ .override = "identity" },
         },
     });
     defer req.deinit();
@@ -322,9 +293,11 @@ fn downloadStreaming(allocator: std.mem.Allocator, client: *std.http.Client, url
             try writer.interface.writeAll(buf[0..n]);
             downloaded += n;
 
-            const percent = downloaded * 100 / total_size;
-            try stdout.interface.print("\rDownloading: {d}% ({d}/{d} bytes)", .{ percent, downloaded, total_size });
-            try stdout.interface.flush();
+            if (options.show_progress) {
+                const percent = downloaded * 100 / total_size;
+                try stdout.interface.print("\rDownloading: {d}% ({d}/{d} bytes)", .{ percent, downloaded, total_size });
+                try stdout.interface.flush();
+            }
         }
     } else {
         // Unknown length (no Content-Length header): the body reader is the raw
@@ -336,19 +309,22 @@ fn downloadStreaming(allocator: std.mem.Allocator, client: *std.http.Client, url
             try writer.interface.writeAll(buf[0..n]);
             downloaded += n;
 
-            try stdout.interface.print("\rDownloading: {d} bytes", .{downloaded});
-            try stdout.interface.flush();
+            if (options.show_progress) {
+                try stdout.interface.print("\rDownloading: {d} bytes", .{downloaded});
+                try stdout.interface.flush();
+            }
         }
         if (watch.stalled()) return error.Stalled;
     }
     try writer.interface.flush();
-    try stdout.interface.writeAll("\n");
-    try stdout.interface.flush();
+    if (options.show_progress) {
+        try stdout.interface.writeAll("\n");
+        try stdout.interface.flush();
+    }
 }
 
-fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info: DownloadInfo, file: std.fs.File, options: DownloadOptions) !void {
-    const req_client = http_util.clientFor(allocator, client, info.final_url);
-    std.log.info("Starting parallel download ({} threads, {d} bytes)...", .{ options.threads, info.size });
+fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info: DownloadInfo, file: std.fs.File, watch: *timeout.Watch, options: DownloadOptions) !void {
+    std.log.info("Starting parallel download of {s} ({} threads, {d} bytes)...", .{ info.final_url, options.threads, info.size });
 
     const chunk_size = (info.size + options.threads - 1) / options.threads;
     var threads = try allocator.alloc(std.Thread, options.threads);
@@ -366,6 +342,12 @@ fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info
     var failed_values = try allocator.alloc(std.atomic.Value(bool), options.threads);
     defer allocator.free(failed_values);
 
+    var fallback = std.atomic.Value(bool).init(false);
+    // Concurrent TLS handshakes on one 0.15.2 client race, so each chunk gets
+    // its own client (and inherits the already-rescanned certificate bundle).
+    var clients = try allocator.alloc(std.http.Client, options.threads);
+    defer allocator.free(clients);
+
     for (0..options.threads) |i| {
         const start = i * chunk_size;
         const end = @min((i + 1) * chunk_size - 1, info.size - 1);
@@ -375,65 +357,102 @@ fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info
         failed_values[i] = std.atomic.Value(bool).init(false);
         targets[i] = target;
 
+        clients[i] = http_util.initClient(allocator);
+        // A fresh client per chunk avoids the TLS race, but it must still
+        // honour the same proxy bypass as the probe and streaming requests.
+        http_util.applyNoProxy(allocator, &clients[i], info.final_url);
+        clients[i].ca_bundle = client.ca_bundle;
         contexts[i] = .{
-            .client = req_client,
+            .client = &clients[i],
+            .allocator = allocator,
             .url = info.final_url,
             .file = file,
             .start = start,
             .end = end,
             .id = @intCast(i),
+            .extra_headers = options.extra_headers,
             .progress = &progress_values[i],
             .failed = &failed_values[i],
+            .fallback = &fallback,
+            .outer_watch = watch,
         };
 
         threads[i] = try std.Thread.spawn(.{}, downloadChunk, .{&contexts[i]});
     }
+    // Any `try` in the reporter below must not return while chunk threads still
+    // point into the contexts/clients/file that their defers release.
+    errdefer for (threads) |t| t.join();
 
-    // Reporter loop
-    var stdout_buf: [1024]u8 = undefined;
-    var stdout_file = std.fs.File.stdout();
-    var stdout = stdout_file.writer(&stdout_buf);
+    if (options.show_progress) {
+        // Reporter loop. Suppressed when several binaries download at once:
+        // the cursor-up redraws of different transfers would overwrite each
+        // other and leave a garbled terminal behind.
+        var stdout_buf: [1024]u8 = undefined;
+        var stdout_file = std.fs.File.stdout();
+        var stdout = stdout_file.writer(&stdout_buf);
 
-    // Enable VT100 on Windows if possible
-    if (@import("builtin").os.tag == .windows) {
-        const windows = std.os.windows;
-        const handle = windows.GetStdHandle(windows.STD_OUTPUT_HANDLE) catch null;
-        if (handle) |h| {
-            var mode: windows.DWORD = undefined;
-            if (windows.kernel32.GetConsoleMode(h, &mode) != 0) {
-                _ = windows.kernel32.SetConsoleMode(h, mode | 0x0004); // ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        // Enable VT100 on Windows if possible
+        if (@import("builtin").os.tag == .windows) {
+            const windows = std.os.windows;
+            const handle = windows.GetStdHandle(windows.STD_OUTPUT_HANDLE) catch null;
+            if (handle) |h| {
+                var mode: windows.DWORD = undefined;
+                if (windows.kernel32.GetConsoleMode(h, &mode) != 0) {
+                    _ = windows.kernel32.SetConsoleMode(h, mode | 0x0004); // ENABLE_VIRTUAL_TERMINAL_PROCESSING
+                }
             }
         }
-    }
 
-    while (true) {
-        var all_done = true;
-        for (0..options.threads) |i| {
-            const d = progress_values[i].load(.monotonic);
-            const target = targets[i];
-            const percent = if (target > 0) (d * 100 / target) else 100;
+        while (true) {
+            var all_done = true;
+            for (failed_values) |fv| {
+                if (fv.load(.monotonic)) {
+                    // A failed chunk never reaches its progress target; without
+                    // this the reporter would spin forever while the caller
+                    // waits for the join. Rejoin now and let the retry wrapper
+                    // decide whether to try again.
+                    all_done = false;
+                    break;
+                }
+            }
+            if (!all_done) break;
+            for (0..options.threads) |i| {
+                const d = progress_values[i].load(.monotonic);
+                const target = targets[i];
+                const percent = if (target > 0) (d * 100 / target) else 100;
 
-            // Simplified progress bar [####....]
-            const bar_width = 20;
-            const filled = (percent * bar_width) / 100;
-            var bar: [bar_width]u8 = undefined;
-            for (0..bar_width) |j| {
-                bar[j] = if (j < filled) '#' else '.';
+                // Simplified progress bar [####....]
+                const bar_width = 20;
+                const filled = (percent * bar_width) / 100;
+                var bar: [bar_width]u8 = undefined;
+                for (0..bar_width) |j| {
+                    bar[j] = if (j < filled) '#' else '.';
+                }
+
+                const bar_slice: []const u8 = &bar;
+                try stdout.interface.print("Thread {d:2}: [{s}] {d:3}% ({d}/{d})\n", .{ i, bar_slice, percent, d, target });
+                if (d < target) all_done = false;
             }
 
-            const bar_slice: []const u8 = &bar;
-            try stdout.interface.print("Thread {d:2}: [{s}] {d:3}% ({d}/{d})\n", .{ i, bar_slice, percent, d, target });
-            if (d < target) all_done = false;
+            if (all_done) break;
+            try stdout.interface.flush();
+            std.Thread.sleep(100 * std.time.ns_per_ms);
+            try stdout.interface.print("\x1b[{d}A", .{options.threads});
         }
-
-        if (all_done) break;
-        try stdout.interface.flush();
-        std.Thread.sleep(100 * std.time.ns_per_ms);
-        try stdout.interface.print("\x1b[{d}A", .{options.threads});
     }
 
     for (threads) |t| {
         t.join();
+    }
+
+    // A server that advertises ranges but ignores Range would give every chunk
+    // the start of the file. Re-read it as one stream instead of corrupting it.
+    if (fallback.load(.monotonic)) {
+        std.log.debug("server ignored Range requests for {s}; streaming instead", .{info.final_url});
+        try file.seekTo(0);
+        try file.setEndPos(0);
+        try downloadStreaming(allocator, client, info.final_url, file, watch, options);
+        return;
     }
 
     // Fail the download if any chunk failed: a partially written file must
@@ -451,11 +470,16 @@ fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info
         return error.DownloadFailed;
     }
 
-    try stdout.interface.writeAll("\nDownload complete.\n");
-    try stdout.interface.flush();
+    if (options.show_progress) {
+        var stdout_buf: [128]u8 = undefined;
+        var stdout_file = std.fs.File.stdout();
+        var stdout = stdout_file.writer(&stdout_buf);
+        try stdout.interface.writeAll("\nDownload complete.\n");
+        try stdout.interface.flush();
+    }
 }
 
-fn downloadChunk(ctx: *const Context) void {
+fn downloadChunk(ctx: *Context) void {
     // Each chunk gets its own watchdog: a shared one would be kept alive by the
     // chunks that are still moving while this one is stuck. Nobody abandons a
     // chunk, so a stuck one relies on the watchdog's last-resort exit.
@@ -466,17 +490,23 @@ fn downloadChunk(ctx: *const Context) void {
     defer watch.end();
 
     const uri = std.Uri.parse(ctx.url) catch return;
-    var range_buf: [128]u8 = undefined;
-    const range_header = std.fmt.bufPrint(&range_buf, "bytes={d}-{d}", .{ ctx.start, ctx.end }) catch return;
+    const range_header = std.fmt.bufPrint(&ctx.range_buf, "bytes={d}-{d}", .{ ctx.start, ctx.end }) catch return;
+
+    const headers = ctx.allocator.alloc(std.http.Header, ctx.extra_headers.len + 1) catch {
+        ctx.failed.store(true, .monotonic);
+        return;
+    };
+    defer ctx.allocator.free(headers);
+    @memcpy(headers[0..ctx.extra_headers.len], ctx.extra_headers);
+    headers[ctx.extra_headers.len] = .{ .name = "Range", .value = range_header };
 
     var req = ctx.client.request(.GET, uri, .{
         .redirect_behavior = @enumFromInt(5),
-        .extra_headers = &[_]std.http.Header{
-            .{ .name = "Range", .value = range_header },
-        },
+        .extra_headers = headers,
         .headers = .{
             .user_agent = .{ .override = "bin-zig-cli" },
             .connection = .{ .override = "close" },
+            .accept_encoding = .{ .override = "identity" },
         },
     }) catch |err| {
         std.log.err("Thread {}: request failed: {any}", .{ ctx.id, err });
@@ -498,6 +528,14 @@ fn downloadChunk(ctx: *const Context) void {
         return;
     };
     watch.trackRequest(&req); // a redirect swapped in a new connection
+    if (resp.head.status == .ok) {
+        // The probe saw a 206, so this is a server changing its answer. Fall
+        // back to one stream rather than assembling four copies of byte zero.
+        std.log.warn("Thread {}: server ignored Range; falling back to streaming", .{ctx.id});
+        ctx.fallback.store(true, .monotonic);
+        ctx.failed.store(true, .monotonic);
+        return;
+    }
     if (resp.head.status != .partial_content and resp.head.status != .ok) {
         std.log.err("Thread {}: unexpected status {d}", .{ ctx.id, @intFromEnum(resp.head.status) });
         ctx.failed.store(true, .monotonic);
@@ -527,6 +565,7 @@ fn downloadChunk(ctx: *const Context) void {
             break;
         }
         watch.touch();
+        ctx.outer_watch.touch();
         ctx.file.pwriteAll(buf[0..n], offset) catch |err| {
             std.log.err("Thread {}: write error at offset {}: {any}", .{ ctx.id, offset, err });
             ctx.failed.store(true, .monotonic);
@@ -650,9 +689,199 @@ test "a peer that goes silent is aborted instead of hanging" {
     const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/asset", .{port});
 
     const started = std.time.milliTimestamp();
-    const result = downloadToMemory(std.heap.page_allocator, &client, url, &.{});
+    const result = downloadToMemory(std.heap.page_allocator, &client, url, .{});
     const elapsed = std.time.milliTimestamp() - started;
 
     try std.testing.expectError(error.Stalled, result);
     try std.testing.expect(elapsed < 10_000);
+}
+
+// Asset transfers must actually use the chunked downloader, not just compile
+// it: a server that answers Range requests should see the probe plus one
+// request per chunk, and the file assembled from those chunks must be exact.
+fn readSocket(conn: anytype, buf: []u8) !usize {
+    if (@import("builtin").os.tag == .windows) {
+        // Stream.read() maps to ReadFile, which rejects a Winsock handle;
+        // posix.recv() would pull in libc. WSARecvFrom works without either.
+        const rc = std.os.windows.recvfrom(conn.stream.handle, buf.ptr, buf.len, 0, null, null);
+        if (rc == std.os.windows.ws2_32.SOCKET_ERROR) return error.ReadFailed;
+        return @intCast(rc);
+    }
+    return std.posix.read(conn.stream.handle, buf);
+}
+
+test "downloadToMemory fetches range chunks in parallel" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const body = try allocator.alloc(u8, 32 * 1024);
+    for (body, 0..) |*byte, i| byte.* = @intCast(i % 251);
+
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(.{ .reuse_address = true });
+    defer server.deinit();
+    const port = server.listen_address.getPort();
+
+    var requests = std.atomic.Value(usize).init(0);
+    const ServerCtx = struct {
+        server: *std.net.Server,
+        body: []const u8,
+        requests: *std.atomic.Value(usize),
+        expected: usize,
+
+        fn run(self: @This()) void {
+            var handled: usize = 0;
+            while (handled < self.expected) : (handled += 1) {
+                const conn = self.server.accept() catch return;
+                defer conn.stream.close();
+
+                // Stream.read() maps to ReadFile on Windows, which rejects a
+                // socket handle here; recv() uses Winsock on both platforms.
+                var req_buf: [4096]u8 = undefined;
+                var total: usize = 0;
+                while (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n") == null and total < req_buf.len) {
+                    const n = readSocket(conn, req_buf[total..]) catch break;
+                    if (n == 0) break;
+                    total += n;
+                }
+                if (total == 0) return;
+                const request = req_buf[0..total];
+
+                var start: usize = 0;
+                var end: usize = self.body.len - 1;
+                var lines = std.mem.splitSequence(u8, request, "\r\n");
+                while (lines.next()) |line| {
+                    if (line.len >= 6 and std.ascii.eqlIgnoreCase(line[0..6], "range:")) {
+                        const value = std.mem.trim(u8, line[6..], " \t");
+                        if (std.mem.startsWith(u8, value, "bytes=")) {
+                            var parts = std.mem.splitScalar(u8, value["bytes=".len..], '-');
+                            const from = parts.next() orelse "0";
+                            const to = parts.next() orelse "";
+                            start = std.fmt.parseInt(usize, from, 10) catch 0;
+                            if (to.len > 0) end = std.fmt.parseInt(usize, to, 10) catch end;
+                        }
+                    }
+                }
+
+                const end_exclusive = @min(end + 1, self.body.len);
+                const slice = self.body[start..end_exclusive];
+                var head_buf: [256]u8 = undefined;
+                const head = std.fmt.bufPrint(&head_buf,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {d}\r\nContent-Range: bytes {d}-{d}/{d}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    .{ slice.len, start, end_exclusive - 1, self.body.len },
+                ) catch return;
+                conn.stream.writeAll(head) catch return;
+                conn.stream.writeAll(slice) catch return;
+                _ = self.requests.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+
+    // One range probe plus four chunks. The server exits after those five
+    // connections; joining it also proves no extra request was made.
+    const thread = try std.Thread.spawn(.{}, ServerCtx.run, .{
+        ServerCtx{ .server = &server, .body = body, .requests = &requests, .expected = 5 },
+    });
+    defer thread.join();
+
+    var client = std.http.Client{ .allocator = std.heap.smp_allocator };
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/asset", .{port});
+
+    const got = try downloadToMemory(allocator, &client, url, .{
+        .threads = 4,
+        .min_parallel_size = 1024,
+        .show_progress = false,
+    });
+    try std.testing.expectEqualSlices(u8, body, got);
+    try std.testing.expectEqual(@as(usize, 5), requests.load(.monotonic));
+}
+
+// The attempt-wide watchdog is armed before the chunks start. A transfer that
+// keeps producing bytes for longer than --timeout must not be declared idle:
+// every chunk read has to keep that outer watch alive, not just its own.
+test "chunk reads keep the attempt watchdog alive while moving" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const body = try allocator.alloc(u8, 4096);
+    for (body, 0..) |*byte, i| byte.* = @intCast(i % 251);
+
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(.{ .reuse_address = true });
+    defer server.deinit();
+    const port = server.listen_address.getPort();
+
+    const Dripper = struct {
+        server: *std.net.Server,
+        body: []const u8,
+
+        fn run(self: @This()) void {
+            const conn = self.server.accept() catch return;
+            defer conn.stream.close();
+
+            var req_buf: [4096]u8 = undefined;
+            var total: usize = 0;
+            while (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n") == null and total < req_buf.len) {
+                const n = readSocket(conn, req_buf[total..]) catch break;
+                if (n == 0) break;
+                total += n;
+            }
+            if (total == 0) return;
+
+            var head_buf: [128]u8 = undefined;
+            const head = std.fmt.bufPrint(&head_buf,
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {d}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                .{self.body.len},
+            ) catch return;
+            conn.stream.writeAll(head) catch return;
+
+            // Make the progress observable in milliseconds: without the outer
+            // touch, its `last` would stay at the value set by begin().
+            std.Thread.sleep(200 * std.time.ns_per_ms);
+            conn.stream.writeAll(self.body) catch return;
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Dripper.run, .{
+        Dripper{ .server = &server, .body = body },
+    });
+    defer thread.join();
+
+    var client = http_util.initClient(std.heap.smp_allocator);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile("chunk.bin", .{ .read = true });
+    defer file.close();
+
+    var outer: timeout.Watch = .{};
+    outer.begin("attempt under test");
+    defer outer.end();
+    const armed_at = outer.last.load(.monotonic);
+    var progress = std.atomic.Value(u64).init(0);
+    var failed = std.atomic.Value(bool).init(false);
+    var fallback = std.atomic.Value(bool).init(false);
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/asset", .{port});
+    var ctx = Context{
+        .client = &client,
+        .allocator = allocator,
+        .url = url,
+        .file = file,
+        .start = 0,
+        .end = body.len - 1,
+        .id = 0,
+        .extra_headers = &.{},
+        .progress = &progress,
+        .failed = &failed,
+        .fallback = &fallback,
+        .outer_watch = &outer,
+    };
+    downloadChunk(&ctx);
+
+    try std.testing.expect(!failed.load(.monotonic));
+    try std.testing.expect(outer.last.load(.monotonic) > armed_at);
+    try std.testing.expectEqual(@as(u64, body.len), progress.load(.monotonic));
 }

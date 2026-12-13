@@ -2,3 +2,4 @@
 zig-out
 bin-python
 .reasonix
+.zig-global-cache

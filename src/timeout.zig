@@ -148,7 +148,9 @@ pub fn waitForAttempt(watch: *Watch, done: *const std.atomic.Value(bool)) bool {
 // Watchdog thread + registry
 // ---------------------------------------------------------------------------
 
-const max_watches = 64;
+// A full update batch can hold a transfer watchdog per worker, a watch for the
+// worker's release request, and up to four chunk watches per active transfer.
+const max_watches = 128;
 
 /// Guards every non-atomic `Watch` field and the registry itself. Lock order is
 /// registry -> stderr (logging happens while it is held), the only order used.

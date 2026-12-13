@@ -34,6 +34,9 @@ pub const FilterOpts = struct {
     preferred_version: []const u8 = "",
     current_version: []const u8 = "",
     auto_select_previous: bool = false,
+    /// Set by parallel updates: suppress per-chunk terminal redraws so
+    /// overlapping transfers do not overwrite each other's progress lines.
+    quiet_download: bool = false,
 };
 
 pub const ProcessedFile = struct {
@@ -287,7 +290,10 @@ pub const Filter = struct {
         self.name = gf.name;
         std.log.debug("Checking binary from {s}", .{gf.url});
         std.log.info("Starting download of {s}", .{gf.url});
-        const data = try download_mod.downloadToMemory(allocator, client, gf.url, gf.extra_headers);
+        const data = try download_mod.downloadToMemory(allocator, client, gf.url, .{
+            .extra_headers = gf.extra_headers,
+            .show_progress = !self.opts.quiet_download,
+        });
         return self.processBytes(allocator, data);
     }
 

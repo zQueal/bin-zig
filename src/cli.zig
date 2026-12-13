@@ -35,8 +35,14 @@ pub fn init(env: std.process.EnvMap) void {
 
 fn colorize(enabled: bool, code: []const u8, s: []const u8) []const u8 {
     if (!enabled) return s;
+    // Color wrappers are built from the shared arena, which is not thread-safe.
+    // Version-check and update workers format colored output too.
+    color_mutex.lock();
+    defer color_mutex.unlock();
     return std.fmt.allocPrint(global_allocator, "\x1b[{s}m{s}\x1b[0m", .{ code, s }) catch s;
 }
+
+var color_mutex: std.Thread.Mutex = .{};
 
 /// fatih/color.FgYellow (33) — current version in update lines.
 pub fn yellow(s: []const u8) []const u8 {

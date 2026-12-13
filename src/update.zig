@@ -25,12 +25,6 @@ const UpdateInfo = struct {
 
 /// Mirrors cmd/update.go of the reference implementation.
 pub fn update(allocator: std.mem.Allocator, conf: *config.Config, env: std.process.EnvMap, args: []const []const u8, opts: UpdateOpts) !void {
-    // Process-lifetime and thread-safe: a stalled attempt can be abandoned while
-    // still inside this client (see timeout.zig), so it is never torn down, and
-    // its allocator must be safe to use from the attempt threads.
-    var client = http_util.initClient(std.heap.smp_allocator);
-    try client.ca_bundle.rescan(std.heap.smp_allocator);
-
     // Resolve which binaries to process.
     var bins_to_process = std.StringHashMap(config.Binary).init(allocator);
     defer bins_to_process.deinit();
@@ -71,8 +65,6 @@ pub fn update(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
         try excluded.put(key, {});
     }
 
-    var to_update = std.ArrayList(struct { info: UpdateInfo, bin: config.Binary, path: []const u8 }).empty;
-    defer to_update.deinit(allocator);
     var update_failures = std.ArrayList([]const u8).empty;
     defer update_failures.deinit(allocator);
 
@@ -80,7 +72,7 @@ pub fn update(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
     // excluded and pinned ones with the same log lines as the reference).
     var jobs = std.ArrayList(CheckJob).empty;
     defer jobs.deinit(std.heap.smp_allocator);
-    for (bin_paths.items) |p| {
+    for (bin_paths.items, 0..) |p, idx| {
         const b = bins_to_process.get(p).?;
         if (excluded.contains(p)) {
             std.log.info("{s} is excluded from updates", .{p});
@@ -91,6 +83,7 @@ pub fn update(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
             continue;
         }
         try jobs.append(std.heap.smp_allocator, .{
+            .index = idx,
             .path = p,
             .bin = b,
             .binary_path = config.expandEnv(allocator, b.path, env) catch b.path,
@@ -106,20 +99,16 @@ pub fn update(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
         .conf = conf,
         .jobs = jobs.items,
     };
-    const parallelism = @min(jobs.items.len, default_update_parallelism);
-    if (parallelism > 1 and jobs.items.len > 1) {
-        var threads = try std.heap.smp_allocator.alloc(std.Thread, parallelism);
-        defer std.heap.smp_allocator.free(threads);
-        for (0..parallelism) |i| {
-            threads[i] = try std.Thread.spawn(.{}, checkWorker, .{&check_ctx});
-        }
-        for (threads) |t| t.join();
-    } else if (jobs.items.len == 1) {
-        checkWorker(&check_ctx);
-    }
+    runParallel(CheckCtx, &check_ctx, checkWorker, @min(jobs.items.len, default_update_parallelism));
 
     var results = check_ctx.results;
     defer results.deinit(std.heap.smp_allocator);
+    // Workers finish in arbitrary order; restore config order before any
+    // output or config write so a parallel run reads like a sequential one.
+    std.mem.sort(CheckResult, results.items, {}, lessCheckResult);
+
+    var update_jobs = std.ArrayList(UpdateJob).empty;
+    defer update_jobs.deinit(allocator);
 
     for (results.items) |r| {
         const p = r.path;
@@ -131,11 +120,17 @@ pub fn update(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
             return err;
         }
         if (r.info) |info| {
-            try to_update.append(allocator, .{ .info = info, .bin = r.bin, .path = p });
+            try update_jobs.append(allocator, .{
+                .index = r.index,
+                .path = p,
+                .bin = r.bin,
+                .info = info,
+                .binary_path = config.expandEnv(allocator, r.bin.path, env) catch r.bin.path,
+            });
         }
     }
 
-    if (to_update.items.len == 0 and update_failures.items.len == 0) {
+    if (update_jobs.items.len == 0 and update_failures.items.len == 0) {
         std.log.info("All binaries are up to date", .{});
         return;
     }
@@ -145,54 +140,61 @@ pub fn update(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
         return error.DryRunExit;
     }
 
-    if (to_update.items.len > 0 and !opts.yes_to_update) {
+    if (update_jobs.items.len > 0 and !opts.yes_to_update) {
         for (update_failures.items) |f| std.log.warn("{s}", .{f});
         update_failures.clearRetainingCapacity();
         try prompt.confirm("Do you want to continue?");
     }
 
-    for (to_update.items) |item| {
-        const ui = item.info;
-        const b = item.bin;
+    // Fetch and install concurrently: the version checks were only half of the
+    // story, and a batch used to wait for each asset download in turn. Workers
+    // never touch the config (its map and its JSON file are not thread-safe);
+    // their results are applied here in config order after every join.
+    var update_ctx = UpdateCtx{
+        .allocator = std.heap.smp_allocator,
+        .env = env,
+        .opts = opts,
+        .jobs = update_jobs.items,
+        .quiet_download = update_jobs.items.len > 1,
+    };
+    runParallel(UpdateCtx, &update_ctx, updateWorker, @min(update_jobs.items.len, default_update_parallelism));
 
-        var provider = providers.Provider.new(allocator, ui.url, b.provider) catch |err| {
+    var updated = update_ctx.results;
+    defer updated.deinit(std.heap.smp_allocator);
+    std.mem.sort(UpdateResult, updated.items, {}, lessUpdateResult);
+
+    var first_err: ?anyerror = null;
+    for (updated.items) |r| {
+        if (r.err) |err| {
             if (opts.continue_on_error) {
-                try update_failures.append(allocator, try std.fmt.allocPrint(allocator, "Error while creating provider for {s}: {s}", .{ ui.url, @errorName(err) }));
-                continue;
+                try update_failures.append(allocator, r.message);
+            } else if (first_err == null) {
+                first_err = err;
             }
-            return err;
-        };
-        std.log.debug("Using provider '{s}' for '{s}'", .{ provider.getID(), ui.url });
-
-        const p_result = provider.fetch(allocator, &client, fetchOptsFor(opts, b)) catch |err| {
-            if (opts.continue_on_error) {
-                try update_failures.append(allocator, try std.fmt.allocPrint(allocator, "Error while fetching {s}: {s}", .{ ui.url, @errorName(err) }));
-                continue;
-            }
-            return err;
-        };
-
-        const hash = try install_mod.saveToDisk(allocator, env, p_result.name, p_result.version, p_result.data, b.path, true);
+            continue;
+        }
+        const file = r.file.?;
 
         // Note: Pinned is intentionally NOT preserved here (matches the
         // reference implementation).
         try config.upsertBinary(conf, .{
-            .path = b.path,
-            .remote_name = p_result.name,
-            .version = p_result.version,
-            .hash = hash,
-            .url = ui.url,
-            .provider = provider.getID(),
-            .package_path = p_result.package_path,
-            .selected_asset = p_result.selected_asset,
+            .path = r.bin.path,
+            .remote_name = file.name,
+            .version = file.version,
+            .hash = r.hash,
+            .url = r.info.url,
+            .provider = r.provider_id,
+            .package_path = file.package_path,
+            .selected_asset = file.selected_asset,
         });
 
-        const expanded = try config.expandEnv(allocator, b.path, env);
+        const expanded = try config.expandEnv(allocator, r.bin.path, env);
         defer allocator.free(expanded);
-        std.log.info("Done updating {s} to {s}", .{ expanded, cli.green(ui.version) });
+        std.log.info("Done updating {s} to {s}", .{ expanded, cli.green(r.info.version) });
     }
 
     for (update_failures.items) |f| std.log.warn("{s}", .{f});
+    if (first_err) |err| return err;
 }
 
 /// Resolves a positional argument or an --exclude value to the config key it
@@ -248,12 +250,38 @@ fn getLatestVersion(allocator: std.mem.Allocator, client: *std.http.Client, b: *
 }
 
 // ---------------------------------------------------------------------------
-// Parallel update checking
+// Parallel update checking and installing
 // ---------------------------------------------------------------------------
 
 const default_update_parallelism = 10;
 
+/// Runs `worker` on up to `limit` threads. Each worker claims jobs from the
+/// context's atomic counter until they run out, so a failed spawn (or a pool
+/// larger than the number of jobs) leaves no work undone: the calling thread
+/// covers whatever no spawned worker reached.
+fn runParallel(Ctx: type, ctx: *Ctx, comptime worker: fn (*Ctx) void, limit: usize) void {
+    if (limit == 0) return;
+    if (limit == 1) {
+        worker(ctx);
+        return;
+    }
+    const threads = std.heap.smp_allocator.alloc(std.Thread, limit) catch {
+        worker(ctx);
+        return;
+    };
+    defer std.heap.smp_allocator.free(threads);
+
+    var spawned: usize = 0;
+    while (spawned < limit) : (spawned += 1) {
+        threads[spawned] = std.Thread.spawn(.{}, worker, .{ctx}) catch break;
+    }
+    for (threads[0..spawned]) |t| t.join();
+    if (spawned < limit) worker(ctx);
+}
+
 const CheckJob = struct {
+    /// Position in config order, used to restore deterministic result order.
+    index: usize,
     path: []const u8,
     bin: config.Binary,
     /// The binary's path with the environment expanded, for providers that read
@@ -262,6 +290,7 @@ const CheckJob = struct {
 };
 
 const CheckResult = struct {
+    index: usize,
     path: []const u8,
     bin: config.Binary,
     info: ?UpdateInfo = null,
@@ -277,12 +306,15 @@ const CheckCtx = struct {
     results: std.ArrayList(CheckResult) = .empty,
 };
 
+fn lessCheckResult(_: void, a: CheckResult, b: CheckResult) bool {
+    return a.index < b.index;
+}
+
 fn checkWorker(ctx: *CheckCtx) void {
     // Each worker gets its own HTTP client: concurrent TLS handshakes on a
     // shared client race in the 0.15.2 stdlib. Per-worker clients still get
     // keep-alive reuse across the requests that worker performs.
-    var client = http_util.initClient(ctx.allocator);
-    client.ca_bundle.rescan(ctx.allocator) catch return;
+    var client = http_util.initClientWithCerts(ctx.allocator);
     // Not deinit'ed: an abandoned attempt (see timeout.zig) can still be inside
     // this client. `ctx.allocator` is already the thread-safe smp allocator.
 
@@ -291,7 +323,7 @@ fn checkWorker(ctx: *CheckCtx) void {
         if (i >= ctx.jobs.len) break;
         const job = ctx.jobs[i];
 
-        var result = CheckResult{ .path = job.path, .bin = job.bin };
+        var result = CheckResult{ .index = job.index, .path = job.path, .bin = job.bin };
         var provider = providers.Provider.new(ctx.allocator, job.bin.url, job.bin.provider) catch |err| {
             result.err = err;
             ctx.mutex.lock();
@@ -309,6 +341,99 @@ fn checkWorker(ctx: *CheckCtx) void {
         ctx.mutex.lock();
         defer ctx.mutex.unlock();
         ctx.results.append(ctx.allocator, result) catch {};
+    }
+}
+
+const UpdateJob = struct {
+    index: usize,
+    path: []const u8,
+    bin: config.Binary,
+    info: UpdateInfo,
+    binary_path: []const u8,
+};
+
+const UpdateResult = struct {
+    index: usize,
+    path: []const u8,
+    bin: config.Binary,
+    info: UpdateInfo,
+    err: ?anyerror = null,
+    /// Preformatted line used by --continue-on-error, filled in by the worker
+    /// while the error's stage (provider, fetch, save) is still known.
+    message: []const u8 = "",
+    file: ?providers.File = null,
+    hash: []const u8 = "",
+    provider_id: []const u8 = "",
+};
+
+const UpdateCtx = struct {
+    allocator: std.mem.Allocator,
+    env: std.process.EnvMap,
+    opts: UpdateOpts,
+    jobs: []const UpdateJob,
+    quiet_download: bool,
+    next: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    /// Without --continue-on-error, no new job is claimed after a failure.
+    /// Jobs already in flight still finish; their results are reported.
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    mutex: std.Thread.Mutex = .{},
+    results: std.ArrayList(UpdateResult) = .empty,
+
+    fn add(self: *UpdateCtx, result: UpdateResult) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.results.append(self.allocator, result) catch {};
+    }
+
+    fn fail(self: *UpdateCtx, result: UpdateResult, err: anyerror, message: []const u8) void {
+        var r = result;
+        r.err = err;
+        r.message = message;
+        if (!self.opts.continue_on_error) self.stop.store(true, .release);
+        self.add(r);
+    }
+};
+
+fn lessUpdateResult(_: void, a: UpdateResult, b: UpdateResult) bool {
+    return a.index < b.index;
+}
+
+fn updateWorker(ctx: *UpdateCtx) void {
+    // Own client per worker, for the same TLS reason as checkWorker and for the
+    // same lifetime reason: a stalled transfer may still be inside it.
+    var client = http_util.initClientWithCerts(ctx.allocator);
+
+    while (true) {
+        if (ctx.stop.load(.acquire)) break;
+        const i = ctx.next.fetchAdd(1, .monotonic);
+        if (i >= ctx.jobs.len) break;
+        const job = ctx.jobs[i];
+        var result = UpdateResult{ .index = job.index, .path = job.path, .bin = job.bin, .info = job.info };
+
+        var provider = providers.Provider.new(ctx.allocator, job.info.url, job.bin.provider) catch |err| {
+            ctx.fail(result, err, std.fmt.allocPrint(ctx.allocator, "Error while creating provider for {s}: {s}", .{ job.info.url, @errorName(err) }) catch "");
+            continue;
+        };
+        std.log.debug("Using provider '{s}' for '{s}'", .{ provider.getID(), job.info.url });
+        provider.setBinaryPath(job.binary_path);
+
+        var fetch_opts = fetchOptsFor(ctx.opts, job.bin);
+        // Concurrent chunk progress would overwrite itself on the terminal.
+        fetch_opts.quiet_download = ctx.quiet_download;
+        const file = provider.fetch(ctx.allocator, &client, fetch_opts) catch |err| {
+            ctx.fail(result, err, std.fmt.allocPrint(ctx.allocator, "Error while fetching {s}: {s}", .{ job.info.url, @errorName(err) }) catch "");
+            continue;
+        };
+
+        const hash = install_mod.saveToDisk(ctx.allocator, ctx.env, file.name, file.version, file.data, job.bin.path, true) catch |err| {
+            ctx.fail(result, err, std.fmt.allocPrint(ctx.allocator, "Error while saving {s}: {s}", .{ job.path, @errorName(err) }) catch "");
+            continue;
+        };
+
+        result.file = file;
+        result.hash = hash;
+        result.provider_id = provider.getID();
+        ctx.add(result);
     }
 }
 
@@ -394,4 +519,51 @@ test "update: an excluded binary is never version-checked" {
 
     // The only managed binary is excluded, so nothing is checked at all.
     try update(allocator, &conf, env, &.{}, .{ .exclude = &.{"tool"} });
+}
+
+test "update: the worker pool claims every job and runs them concurrently" {
+    const Allocator = std.mem.Allocator;
+    const Ctx = struct {
+        allocator: Allocator,
+        next: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        mutex: std.Thread.Mutex = .{},
+        active: usize = 0,
+        peak: usize = 0,
+        jobs: std.ArrayList(usize) = .empty,
+
+        fn worker(self: *@This()) void {
+            while (true) {
+                const i = self.next.fetchAdd(1, .monotonic);
+                if (i >= 12) break;
+
+                self.mutex.lock();
+                self.active += 1;
+                if (self.active > self.peak) self.peak = self.active;
+                self.mutex.unlock();
+
+                std.Thread.sleep(10 * std.time.ns_per_ms);
+
+                self.mutex.lock();
+                self.active -= 1;
+                self.jobs.append(self.allocator, i) catch {};
+                self.mutex.unlock();
+            }
+        }
+    };
+
+    const allocator = std.testing.allocator;
+    var ctx = Ctx{ .allocator = allocator };
+    defer ctx.jobs.deinit(allocator);
+
+    runParallel(Ctx, &ctx, Ctx.worker, 4);
+
+    // If the pool had been collapsed into one loop, peak would stay at 1.
+    try std.testing.expect(ctx.peak >= 2);
+    try std.testing.expectEqual(@as(usize, 12), ctx.jobs.items.len);
+    std.mem.sort(usize, ctx.jobs.items, {}, struct {
+        fn lessThan(_: void, a: usize, b: usize) bool {
+            return a < b;
+        }
+    }.lessThan);
+    for (ctx.jobs.items, 0..) |job, i| try std.testing.expectEqual(i, job);
 }
