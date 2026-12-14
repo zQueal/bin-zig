@@ -61,13 +61,21 @@ pub fn clientFor(allocator: std.mem.Allocator, client: *std.http.Client, url: []
     if (client.http_proxy == null and client.https_proxy == null) return client;
     if (!noProxyMatch(allocator, url)) return client;
 
+    bypass_mutex.lock();
+    defer bypass_mutex.unlock();
+    if (bypass_client) |existing| return existing;
+
     const bypass = std.heap.smp_allocator.create(std.http.Client) catch return client;
     bypass.* = .{ .allocator = std.heap.smp_allocator };
     // Share the caller's (already rescanned) certificate bundle instead of
     // paying for another rescan on every bypassed host.
     shareCerts(client, bypass) catch {};
+    bypass_client = bypass;
     return bypass;
 }
+
+var bypass_mutex: std.Thread.Mutex = .{};
+var bypass_client: ?*std.http.Client = null;
 
 /// Clears the configured proxies on a fresh client when `url` matches
 /// NO_PROXY. Unlike `clientFor`, this mutates a client owned by the caller —
@@ -232,6 +240,7 @@ fn getBodyOnce(allocator: std.mem.Allocator, client: *std.http.Client, url: []co
         },
     });
     defer req.deinit();
+    defer watch.untrackRequest();
     errdefer timeout.dropConnection(&req);
     watch.trackRequest(&req);
     try req.sendBodiless();

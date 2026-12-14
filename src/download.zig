@@ -24,7 +24,7 @@ const Context = struct {
     id: u32,
     extra_headers: []const std.http.Header,
     range_buf: [128]u8 = undefined,
-    progress: *std.atomic.Value(u64),
+    progress: *std.atomic.Value(u32),
     failed: *std.atomic.Value(bool),
     fallback: *std.atomic.Value(bool),
     /// The attempt-wide watchdog: chunk reads keep it alive so a long but
@@ -136,12 +136,12 @@ pub fn downloadToMemory(allocator: std.mem.Allocator, client: *std.http.Client, 
     const file = try std.fs.openFileAbsolute(tmp_path, .{});
     defer file.close();
     const size = (try file.stat()).size;
-    const data = try allocator.alloc(u8, @intCast(size));
+    const data = try allocator.alloc(u8, std.math.cast(usize, size) orelse return error.FileTooBig);
     _ = try file.readAll(data);
     return data;
 }
 
-var temp_counter: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+var temp_counter: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 
 /// A genuinely absolute scratch directory: `bin` is often launched from a
 /// directory it cannot write, and `std.fs.path.resolve` only canonicalizes
@@ -203,6 +203,7 @@ fn fetchDownloadInfo(allocator: std.mem.Allocator, client: *std.http.Client, url
         return err;
     };
     defer req.deinit();
+    defer watch.untrackRequest();
     watch.trackRequest(&req);
     try req.sendBodiless();
 
@@ -261,6 +262,7 @@ fn downloadStreaming(allocator: std.mem.Allocator, client: *std.http.Client, url
         },
     });
     defer req.deinit();
+    defer watch.untrackRequest();
     watch.trackRequest(&req);
     try req.sendBodiless();
 
@@ -324,7 +326,8 @@ fn downloadStreaming(allocator: std.mem.Allocator, client: *std.http.Client, url
 }
 
 fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info: DownloadInfo, file: std.fs.File, watch: *timeout.Watch, options: DownloadOptions) !void {
-    std.log.info("Starting parallel download of {s} ({} threads, {d} bytes)...", .{ info.final_url, options.threads, info.size });
+    // The signed release-asset URL is enormous; keep it out of normal output.
+    std.log.debug("Downloading in {} parallel chunks ({d} bytes)", .{ options.threads, info.size });
 
     // The chunk clients below get a shallow copy of this bundle. For HTTPS,
     // load it once here so none of them tries a lazy rescan while the others
@@ -336,16 +339,14 @@ fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info
         return error.CertificateBundleLoadFailure;
     };
 
-    const chunk_size = (info.size + options.threads - 1) / options.threads;
     var threads = try allocator.alloc(std.Thread, options.threads);
     defer allocator.free(threads);
     var spawned: usize = 0;
-    errdefer for (threads[0..spawned]) |t| t.join();
 
     var contexts = try allocator.alloc(Context, options.threads);
     defer allocator.free(contexts);
 
-    var progress_values = try allocator.alloc(std.atomic.Value(u64), options.threads);
+    var progress_values = try allocator.alloc(std.atomic.Value(u32), options.threads);
     defer allocator.free(progress_values);
 
     var targets = try allocator.alloc(u64, options.threads);
@@ -359,13 +360,18 @@ fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info
     // its own client (and inherits the already-rescanned certificate bundle).
     var clients = try allocator.alloc(std.http.Client, options.threads);
     defer allocator.free(clients);
+    // Registered after the freeing defers: LIFO unwinding joins the chunk
+    // threads before the buffers they point into are released.
+    errdefer for (threads[0..spawned]) |t| t.join();
+
+    const chunk_size = info.size / options.threads + @intFromBool(info.size % options.threads != 0);
 
     for (0..options.threads) |i| {
         const start = i * chunk_size;
-        const end = @min((i + 1) * chunk_size - 1, info.size - 1);
+        const end = @min(std.math.add(u64, start, chunk_size - 1) catch info.size - 1, info.size - 1);
         const target = end - start + 1;
 
-        progress_values[i] = std.atomic.Value(u64).init(0);
+        progress_values[i] = std.atomic.Value(u32).init(0);
         failed_values[i] = std.atomic.Value(bool).init(false);
         targets[i] = target;
 
@@ -419,6 +425,7 @@ fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info
         }
 
         while (true) {
+            if (watch.stalled()) break;
             var all_done = true;
             for (failed_values) |fv| {
                 if (fv.load(.monotonic)) {
@@ -432,9 +439,9 @@ fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info
             }
             if (!all_done) break;
             for (0..options.threads) |i| {
-                const d = progress_values[i].load(.monotonic);
+                const percent: u32 = progress_values[i].load(.monotonic);
                 const target = targets[i];
-                const percent = if (target > 0) (d * 100 / target) else 100;
+                const done_bytes: u64 = @intCast(@as(u128, target) * percent / 100);
 
                 // Simplified progress bar [####....]
                 const bar_width = 20;
@@ -445,8 +452,8 @@ fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info
                 }
 
                 const bar_slice: []const u8 = &bar;
-                try stdout.interface.print("Thread {d:2}: [{s}] {d:3}% ({d}/{d})\n", .{ i, bar_slice, percent, d, target });
-                if (d < target) all_done = false;
+                try stdout.interface.print("Thread {d:2}: [{s}] {d:3}% ({d}/{d})\n", .{ i, bar_slice, percent, done_bytes, target });
+                if (percent < 100) all_done = false;
             }
 
             if (all_done) break;
@@ -501,7 +508,7 @@ fn downloadChunk(ctx: *Context) void {
     var label_buf: [64]u8 = undefined;
     const label = std.fmt.bufPrint(&label_buf, "downloading chunk {d}", .{ctx.id}) catch "downloading chunk";
     var watch: timeout.Watch = .{};
-    watch.begin(label);
+    watch.beginWithEscalation(label, false);
     defer watch.end();
 
     const uri = std.Uri.parse(ctx.url) catch return;
@@ -529,6 +536,7 @@ fn downloadChunk(ctx: *Context) void {
         return;
     };
     defer req.deinit();
+    defer watch.untrackRequest();
     watch.trackRequest(&req);
     req.sendBodiless() catch |err| {
         std.log.err("Thread {}: sendBodiless failed: {any}", .{ ctx.id, err });
@@ -587,11 +595,12 @@ fn downloadChunk(ctx: *Context) void {
             break;
         };
         offset += n;
-        ctx.progress.store(offset - ctx.start, .monotonic);
+        const pct: u32 = @intCast(@min(100, @as(u128, offset - ctx.start) * 100 / (ctx.end - ctx.start + 1)));
+        ctx.progress.store(pct, .monotonic);
     }
     // Ensure 100% on exit (only when the chunk fully succeeded).
     if (!ctx.failed.load(.monotonic)) {
-        ctx.progress.store(ctx.end - ctx.start + 1, .monotonic);
+        ctx.progress.store(100, .monotonic);
     }
 }
 
@@ -602,6 +611,19 @@ fn downloadChunk(ctx: *Context) void {
 // The watchdog must flag a transfer that stops receiving data. This is the
 // portable half of the guarantee: detection always works, so `bin` reports the
 // stall instead of silently blocking.
+test "watch: untracking a finished request leaves nothing to interrupt" {
+    var watch: timeout.Watch = .{};
+    watch.begin("untrack test");
+    defer watch.end();
+
+    var finished: std.http.Client.Request = undefined;
+    watch.trackRequest(&finished);
+    try std.testing.expect(watch.request != null);
+
+    watch.untrackRequest();
+    try std.testing.expect(watch.request == null);
+}
+
 test "the watchdog flags a transfer that goes silent" {
     timeout.stall_seconds = 1;
     defer timeout.stall_seconds = timeout.default_stall_seconds;
@@ -874,7 +896,7 @@ test "chunk reads keep the attempt watchdog alive while moving" {
     outer.begin("attempt under test");
     defer outer.end();
     const armed_at = outer.last.load(.monotonic);
-    var progress = std.atomic.Value(u64).init(0);
+    var progress = std.atomic.Value(u32).init(0);
     var failed = std.atomic.Value(bool).init(false);
     var fallback = std.atomic.Value(bool).init(false);
 
@@ -898,5 +920,5 @@ test "chunk reads keep the attempt watchdog alive while moving" {
 
     try std.testing.expect(!failed.load(.monotonic));
     try std.testing.expect(outer.last.load(.monotonic) > armed_at);
-    try std.testing.expectEqual(@as(u64, body.len), progress.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 100), progress.load(.monotonic));
 }

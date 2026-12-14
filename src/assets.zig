@@ -355,7 +355,8 @@ pub const Filter = struct {
         while (true) {
             const remaining = max_processed_bytes -| total;
             if (remaining == 0) return error.StreamTooLong;
-            const n = decompress.reader.stream(&out.writer, .limited(remaining)) catch |err| switch (err) {
+            const limit: usize = std.math.cast(usize, remaining) orelse std.math.maxInt(usize);
+            const n = decompress.reader.stream(&out.writer, .limited(limit)) catch |err| switch (err) {
                 error.EndOfStream => break,
                 error.ReadFailed => return error.ReadFailed,
                 error.WriteFailed => return error.WriteFailed,
@@ -527,7 +528,7 @@ pub const Filter = struct {
         const chosen_file = try std.fs.cwd().openFile(full_path, .{});
         defer chosen_file.close();
         const size = (try chosen_file.stat()).size;
-        const out = try allocator.alloc(u8, size);
+        const out = try allocator.alloc(u8, std.math.cast(usize, size) orelse return error.FileTooBig);
         _ = try chosen_file.readAll(out);
 
         return .{

@@ -39,7 +39,7 @@ pub fn install(allocator: std.mem.Allocator, conf: *config.Config, env: std.proc
         final_path = try std.fs.path.join(allocator, &[_][]const u8{ final_path, file_name });
     }
 
-    const hash = try saveToDisk(allocator, env, p_result.name, p_result.version, p_result.data, final_path, opts.force);
+    const hash = try saveToDisk(allocator, env, p_result.name, p_result.version, p_result.data, final_path, opts.force, null);
 
     // Convert to absolute path before storing in config.
     const abs_path = try std.fs.path.resolve(allocator, &[_][]const u8{final_path});
@@ -66,7 +66,7 @@ fn isDir(path: []const u8) bool {
 
 /// saveToDisk writes the data atomically via ".new"/".old" siblings and
 /// returns the hex SHA-256 of the written bytes (mirrors cmd/saveToDisk).
-pub fn saveToDisk(allocator: std.mem.Allocator, env: std.process.EnvMap, name: []const u8, version: []const u8, data: []const u8, path: []const u8, overwrite: bool) ![]const u8 {
+pub fn saveToDisk(allocator: std.mem.Allocator, env: std.process.EnvMap, name: []const u8, version: []const u8, data: []const u8, path: []const u8, overwrite: bool, deferred: ?*bool) ![]const u8 {
     const epath = try config.expandEnv(allocator, path, env);
     const dir = std.fs.path.dirname(epath) orelse ".";
     const base = std.fs.path.basename(epath);
@@ -110,10 +110,12 @@ pub fn saveToDisk(allocator: std.mem.Allocator, env: std.process.EnvMap, name: [
         std.fs.cwd().rename(epath, old_path) catch |err| {
             // Windows does not allow renaming the mapped image of a running
             // process, so a binary cannot replace itself in-process. Keep the
-            // target intact, finish after this process exits in a helper, and
-            // report success now (see scheduleFinish/finishUpdate).
+            // target intact and finish after this process exits in a helper.
+            // The caller is told so it can stage the config sidecar instead of
+            // claiming the swap already happened.
             if (@import("builtin").os.tag == .windows and err == error.AccessDenied) {
-                try scheduleFinish(allocator, epath, new_path, old_path);
+                try scheduleFinish(allocator, env, epath, new_path, old_path);
+                if (deferred) |d| d.* = true;
                 return hash;
             }
             std.fs.cwd().deleteFile(new_path) catch {};
@@ -138,21 +140,32 @@ pub fn saveToDisk(allocator: std.mem.Allocator, env: std.process.EnvMap, name: [
     return hash;
 }
 
+/// Sidecar that carries the pending config while the update helper waits for
+/// the owner process to exit. The helper renames it over config.json only
+/// after the binary swap succeeded.
+pub fn updaterSidecarPath(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
+    const dir = std.fs.path.dirname(path) orelse ".";
+    const base = std.fs.path.basename(path);
+    return std.fmt.allocPrint(allocator, "{s}{c}.{s}.updater.config", .{ dir, std.fs.path.sep, base });
+}
+
 /// Copies the staged binary under a different name and launches it as a
 /// detached helper. The helper waits for this process to release the running
 /// image and then performs the rename into place; it cannot be the `.new`
 /// file itself, because a helper running from that path would be locked too.
-fn scheduleFinish(allocator: std.mem.Allocator, epath: []const u8, new_path: []const u8, old_path: []const u8) !void {
+fn scheduleFinish(allocator: std.mem.Allocator, env: std.process.EnvMap, epath: []const u8, new_path: []const u8, old_path: []const u8) !void {
     const dir = std.fs.path.dirname(epath) orelse ".";
     const base = std.fs.path.basename(epath);
     const helper = try std.fmt.allocPrint(allocator, "{s}{c}.{s}.updater.exe", .{ dir, std.fs.path.sep, base });
+    const sidecar = try updaterSidecarPath(allocator, epath);
+    const config_path = config.getConfigPath(allocator, env) catch "";
 
     std.fs.cwd().deleteFile(helper) catch {};
     try std.fs.cwd().copyFile(new_path, std.fs.cwd(), helper, .{});
 
     const child = try allocator.create(std.process.Child);
     child.* = std.process.Child.init(&[_][]const u8{
-        helper, finish_flag, epath, new_path, old_path, helper,
+        helper, finish_flag, epath, new_path, old_path, helper, config_path, sidecar,
     }, allocator);
     child.stdin_behavior = .Ignore;
     child.stdout_behavior = .Ignore;
@@ -164,14 +177,32 @@ fn scheduleFinish(allocator: std.mem.Allocator, epath: []const u8, new_path: []c
 }
 
 /// Helper entry point, invoked as `<updater>.exe --_finish-update <target>
-/// <new> <old> <helper>`. Waiting is done by retrying the rename: the moment
-/// the owner process exits, the running image can be moved aside.
+/// <new> <old> <helper> <config> <sidecar>`. Waiting is done by retrying the
+/// rename: the moment the owner process exits, the running image can be moved
+/// aside. Only then is the staged config applied.
 pub fn finishUpdate(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    if (args.len != 4) return error.InvalidArgument;
+    if (args.len != 6) return error.InvalidArgument;
     const epath = args[0];
     const new_path = args[1];
     const old_path = args[2];
     const helper = args[3];
+    const config_path = args[4];
+    const sidecar = args[5];
+
+    // The hidden command moves and deletes files: keep every operated path in
+    // the target's directory and under the expected sibling names.
+    const dir = std.fs.path.dirname(epath) orelse return error.InvalidArgument;
+    const base = std.fs.path.basename(epath);
+    const expected_helper = try std.fmt.allocPrint(allocator, ".{s}.updater.exe", .{base});
+    const expected_sidecar = try std.fmt.allocPrint(allocator, ".{s}.updater.config", .{base});
+    for ([_][]const u8{ new_path, old_path, helper }) |p| {
+        const d = std.fs.path.dirname(p) orelse return error.InvalidArgument;
+        if (!std.mem.eql(u8, d, dir)) return error.InvalidArgument;
+    }
+    if (!std.mem.eql(u8, std.fs.path.basename(helper), expected_helper)) return error.InvalidArgument;
+    if (!std.mem.eql(u8, std.fs.path.basename(sidecar), expected_sidecar)) return error.InvalidArgument;
+
+    errdefer if (sidecar.len > 0) std.fs.cwd().deleteFile(sidecar) catch {};
 
     const max_waits: usize = 600; // 60 seconds at 100ms per retry
     var waits: usize = 0;
@@ -191,10 +222,23 @@ pub fn finishUpdate(allocator: std.mem.Allocator, args: []const []const u8) !voi
         return err;
     };
     std.fs.cwd().deleteFile(old_path) catch {};
+
+    if (sidecar.len > 0 and config_path.len > 0) {
+        var config_waits: usize = 0;
+        while (std.fs.cwd().statFile(sidecar)) |_| break else |err| {
+            if (err != error.FileNotFound or config_waits >= max_waits) return err;
+            config_waits += 1;
+            std.Thread.sleep(100 * std.time.ns_per_ms);
+        }
+        std.fs.cwd().rename(sidecar, config_path) catch |err| {
+            std.fs.cwd().deleteFile(sidecar) catch {};
+            return err;
+        };
+    }
+
     // A running image cannot delete itself on Windows; the next update
     // reclaims the helper name in scheduleFinish above.
     std.fs.cwd().deleteFile(helper) catch {};
-    _ = allocator;
 }
 
 /// Picks the sibling `epath` is moved aside to: the plain ".old" when it can be
@@ -296,7 +340,7 @@ test "saveToDisk: replaces a target whose .old sibling cannot be removed" {
     var env = std.process.EnvMap.init(allocator);
     defer env.deinit();
 
-    const hash = try saveToDisk(allocator, env, "victim", "v2", "new binary", target, true);
+    const hash = try saveToDisk(allocator, env, "victim", "v2", "new binary", target, true, null);
     try std.testing.expectEqual(@as(usize, 64), hash.len);
 
     const got = try readFileAt(allocator, target);
@@ -327,7 +371,7 @@ test "saveToDisk: reclaims the plain .old sibling when it can be deleted" {
     var env = std.process.EnvMap.init(allocator);
     defer env.deinit();
 
-    _ = try saveToDisk(allocator, env, "victim", "v2", "new binary", target, true);
+    _ = try saveToDisk(allocator, env, "victim", "v2", "new binary", target, true, null);
 
     const got = try readFileAt(allocator, target);
     try std.testing.expectEqualStrings("new binary", got);

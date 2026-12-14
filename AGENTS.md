@@ -36,9 +36,9 @@ the irreversible step.
   deliberate, documented in `README.md` under *Notes vs. the reference*, and
   listed under
   [Preserve these advantages](#preserve-these-advantages-over-upstream).
-- **Windows x86_64 is the only shipped target.** Other targets may build, but
-  releases contain one file: a Windows `.exe`. Do not add release assets for
-  Linux/macOS/Android unless the user explicitly asks.
+- **Windows x86/x86_64 and Linux x86/x86_64 are the shipped targets.** Releases
+  contain one asset per target. Do not add other platforms unless the user
+  explicitly asks.
 - **Config compatibility is a contract.** The JSON config must stay
   byte-compatible with the Go version (`default_path`, `bins`, and the
   `config.Binary` field names). Never rename fields or change the resolution
@@ -56,9 +56,11 @@ the irreversible step.
 
 ```sh
 zig version                                   # must be 0.15.2
-zig build test --summary all                  # full test suite (currently 102 tests)
+zig build test --summary all                  # full test suite (currently 106 tests)
 zig build -Doptimize=ReleaseSafe              # native Windows release build
-zig build -Dtarget=x86_64-windows -Doptimize=ReleaseSafe  # portable baseline check
+zig build -Dtarget=x86-windows-gnu -Doptimize=ReleaseSafe
+zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe
+zig build -Dtarget=x86-linux-musl -Doptimize=ReleaseSafe
 ```
 
 On Windows, `just` wraps the common commands (`just build`, `just debug`,
@@ -337,7 +339,9 @@ both lists instead of dropping the protection.
   `AccessDenied`, so when that rename fails the staged binary is copied to
   `.{name}.updater.exe` and launched as a detached helper with the hidden
   `--_finish-update` command. The helper retries the move until the owner
-  exits, then renames `.new` into place and cleans up the old/helper siblings.
+  exits, then renames `.new` into place, installs the staged config sidecar and
+  cleans up the old/helper siblings. The parent stages the config instead of
+  writing it early, so a helper failure cannot leave a false version record.
   A helper cannot run from `.new` itself: that file would be locked too.
 - **Upstream:** renames onto the running image and fails with `Access is
   denied`; elevation does not help because it is a sharing violation.
@@ -377,7 +381,8 @@ both lists instead of dropping the protection.
   named temporary file and reads it back, so the asset pipeline keeps its
   in-memory decompression while the transfer itself runs in parallel. A server
   that answers the probe with 200 falls back to one streamed request. Keep the
-  probe, the per-chunk clients and the watchdogs when touching this path.
+  probe, the per-chunk clients and the watchdogs when touching this path. Do
+  not print signed redirect URLs at info level: they are huge and unusable.
 
 #### These look like divergences but are upstream parity
 
@@ -403,11 +408,14 @@ A regression here is a porting bug, not a lost feature.
 
 ## Release workflow
 
-Releases are Windows-only, titled `bin-zig X.Y.Z`, tagged `vX.Y.Z` (annotated),
-with one asset named exactly:
+Releases are titled `bin-zig X.Y.Z` and tagged `vX.Y.Z` (annotated), with four
+assets named exactly:
 
 ```text
 bin_<version>_windows_amd64.exe
+bin_<version>_windows_x86.exe
+bin_<version>_linux_amd64
+bin_<version>_linux_x86
 ```
 
 The version in the asset name has **no** `v` prefix. Existing installs depend
@@ -446,14 +454,16 @@ artefact.
 
 ```sh
 cp zig-out/bin/bin.exe zig-out/bin_X.Y.Z_windows_amd64.exe
+cp zig-out/bin/bin.exe zig-out/bin_X.Y.Z_windows_x86.exe   # after the x86 build
+cp zig-out/bin/bin zig-out/bin_X.Y.Z_linux_amd64
+cp zig-out/bin/bin zig-out/bin_X.Y.Z_linux_x86
 sha256sum zig-out/bin_X.Y.Z_windows_amd64.exe
 ```
 
 Under PowerShell use `Copy-Item` and
 `Get-FileHash zig-out/bin_X.Y.Z_windows_amd64.exe -Algorithm SHA256`.
 
-Upload only the `.exe`. Do not upload `bin.pdb`, `bin.exe` under its plain
-name, or any archive.
+Do not upload `bin.pdb`, `bin.exe` under its plain name, or any archive.
 
 ### 4. Commit, tag, push
 
@@ -475,7 +485,9 @@ Write the notes to an ignored file (for example
 `zig-out/release-notes-X.Y.Z.md`) and use:
 
 ```sh
-gh release create vX.Y.Z zig-out/bin_X.Y.Z_windows_amd64.exe \
+gh release create vX.Y.Z \
+  zig-out/bin_X.Y.Z_windows_amd64.exe zig-out/bin_X.Y.Z_windows_x86.exe \
+  zig-out/bin_X.Y.Z_linux_amd64 zig-out/bin_X.Y.Z_linux_x86 \
   --title "bin-zig X.Y.Z" \
   --notes-file zig-out/release-notes-X.Y.Z.md
 ```
@@ -491,8 +503,11 @@ Synced with upstream marcosnils/bin vA.B.C:
 - <user-visible change>
 
 SHA-256 (`bin_X.Y.Z_windows_amd64.exe`): `<hash>`
+SHA-256 (`bin_X.Y.Z_windows_x86.exe`): `<hash>`
+SHA-256 (`bin_X.Y.Z_linux_amd64`): `<hash>`
+SHA-256 (`bin_X.Y.Z_linux_x86`): `<hash>`
 
-This release contains a Windows binary only.
+This release contains one binary per supported target.
 ```
 
 If there was no upstream sync, replace the sync sentence with a short summary

@@ -67,6 +67,11 @@ pub fn main() !void {
 }
 
 fn run(allocator: std.mem.Allocator, env: std.process.EnvMap, args: []const []const u8) !void {
+    // Hidden update helper: dispatch before flag filtering so a path that
+    // looks like a global flag is never stripped from the arguments.
+    if (args.len > 0 and std.mem.eql(u8, args[0], install_cmd.finish_flag)) {
+        return install_cmd.finishUpdate(allocator, args[1..]);
+    }
     // Global flags (cobra persistent flags: they may appear anywhere, including
     // after the command).
     var debug = false;
@@ -96,9 +101,6 @@ fn run(allocator: std.mem.Allocator, env: std.process.EnvMap, args: []const []co
         try filtered.append(allocator, a);
     }
     const argv = filtered.items;
-    if (argv.len > 0 and std.mem.eql(u8, argv[0], install_cmd.finish_flag)) {
-        return install_cmd.finishUpdate(allocator, argv[1..]);
-    }
     cli.debug_enabled = debug;
     if (debug) std.log.info("debug logs enabled, version: {s}", .{version_string});
 

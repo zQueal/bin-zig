@@ -72,21 +72,34 @@ pub const Watch = struct {
     label: []const u8 = "",
     /// Milliseconds of the last observed activity. Atomic because `touch()`
     /// runs on the transfer thread while the monitor reads it.
-    last: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
+    // Atomic values must be at most pointer-sized for 32-bit targets. The
+    // millisecond clock is truncated to u32; wrapping subtraction below keeps
+    // elapsed-time comparisons correct across the ~49-day wrap.
+    last: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// The request the transfer is currently waiting on. Guarded by
     /// `registry_mutex`, since the monitor reads it while the transfer thread is
     /// blocked inside that very request and cannot synchronise itself.
     request: ?*const std.http.Client.Request = null,
     active: bool = false,
-    tripped: bool = false,
-    tripped_at: i64 = 0,
+    /// Written by the monitor thread, read by the thread waiting for an
+    /// attempt; must be atomic.
+    tripped: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    tripped_at: u32 = 0,
+    /// Chunk watches do not own the attempt: a stalled chunk must never kill
+    /// the process, because the retry wrapper abandons the whole attempt.
+    escalate: bool = true,
 
     /// Arms the watchdog for one transfer attempt. `label_text` must outlive it
     /// (the callers use a stack buffer in the retry loop, which does).
     pub fn begin(self: *Watch, label_text: []const u8) void {
+        self.beginWithEscalation(label_text, true);
+    }
+
+    pub fn beginWithEscalation(self: *Watch, label_text: []const u8, escalate: bool) void {
         self.* = .{
             .label = label_text,
-            .last = std.atomic.Value(i64).init(std.time.milliTimestamp()),
+            .last = std.atomic.Value(u32).init(monotonicMillis()),
+            .escalate = escalate,
         };
         if (stall_seconds == 0) return;
         self.active = true;
@@ -114,7 +127,7 @@ pub const Watch = struct {
     /// Records progress. Called after every successful read/write.
     pub fn touch(self: *Watch) void {
         if (!self.active) return;
-        self.last.store(std.time.milliTimestamp(), .release);
+        self.last.store(monotonicMillis(), .release);
     }
 
     /// Records the request the transfer is currently waiting on, so the monitor
@@ -127,11 +140,25 @@ pub const Watch = struct {
         self.request = req;
     }
 
+    /// Forgets the request once it has been deinitialized. The watch can stay
+    /// armed for the rest of a multi-step transfer (a range probe followed by
+    /// chunk downloads), and interrupting a freed request crashes the monitor.
+    pub fn untrackRequest(self: *Watch) void {
+        if (!self.active) return;
+        registry_mutex.lock();
+        defer registry_mutex.unlock();
+        self.request = null;
+    }
+
     /// True once the watchdog has tripped for this attempt.
     pub fn stalled(self: *const Watch) bool {
-        return self.tripped;
+        return self.tripped.load(.acquire);
     }
 };
+
+fn monotonicMillis() u32 {
+    return @truncate(@as(u64, @bitCast(std.time.milliTimestamp())));
+}
 
 /// Waits for an attempt to finish and reports whether it got there. Returns
 /// false when `watch` tripped first, meaning the caller should abandon the
@@ -184,6 +211,11 @@ fn addWatch(w: *Watch) void {
 fn removeWatch(w: *Watch) void {
     registry_mutex.lock();
     defer registry_mutex.unlock();
+    removeWatchLocked(w);
+}
+
+/// Caller holds registry_mutex.
+fn removeWatchLocked(w: *Watch) void {
 
     for (registry[0..registry_len], 0..) |entry, i| {
         if (entry != w) continue;
@@ -215,13 +247,13 @@ fn monitorLoop() void {
         std.Thread.sleep(monitor_interval_ms * std.time.ns_per_ms);
 
         registry_mutex.lock();
-        const now = std.time.milliTimestamp();
+        const now = monotonicMillis();
         for (registry[0..registry_len]) |w| {
             if (!w.active) continue;
 
-            if (!w.tripped) {
-                if (now - w.last.load(.acquire) < @as(i64, stall_seconds) * 1000) continue;
-                w.tripped = true;
+            if (!w.tripped.load(.monotonic)) {
+                if (@as(u64, now -% w.last.load(.acquire)) < @as(u64, stall_seconds) * 1000) continue;
+                w.tripped.store(true, .release);
                 w.tripped_at = now;
                 // Reported as a warning: the attempt is retried, and only if it
                 // cannot be given up on at all does an error-level line (or
@@ -230,10 +262,16 @@ fn monitorLoop() void {
                 // as a logged error by the test runner.
                 std.log.warn("no data received for {d}s while {s}: giving up on the stalled transfer", .{ stall_seconds, w.label });
                 interrupt(w);
+                if (!w.escalate) {
+                    // A chunk belongs to an attempt the caller may abandon;
+                    // never let one parked chunk kill the whole process.
+                    w.active = false;
+                    removeWatchLocked(w);
+                }
                 continue;
             }
 
-            if (now - w.tripped_at < exit_grace_ms) continue;
+            if (@as(u64, now -% w.tripped_at) < exit_grace_ms) continue;
             std.log.err("stalled transfer could not be interrupted after {d}s; exiting", .{exit_grace_ms / 1000});
             std.process.exit(1);
         }
@@ -260,6 +298,8 @@ pub fn retryable(err: anyerror) bool {
     return switch (err) {
         // The server answered, or there was nothing to answer with.
         error.RequestFailed, // non-2xx status
+        error.DownloadFailed,
+        error.CertificateBundleLoadFailure,
         error.NoReleases,
         error.NoCompatibleFiles,
         error.NoAssetsMatchingPattern,

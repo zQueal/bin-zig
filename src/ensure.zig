@@ -73,7 +73,7 @@ pub fn ensure(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
             return err;
         };
 
-        const hash = try install_mod.saveToDisk(allocator, env, p_result.name, p_result.version, p_result.data, ep, true);
+        const hash = try install_mod.saveToDisk(allocator, env, p_result.name, p_result.version, p_result.data, ep, true, null);
 
         // Pinned is preserved (unlike update).
         try config.upsertBinary(conf, .{
@@ -96,7 +96,7 @@ fn fileHashHex(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
     const file = try std.fs.openFileAbsolute(path, .{});
     defer file.close();
     const size = (try file.stat()).size;
-    const data = try allocator.alloc(u8, size);
+    const data = try allocator.alloc(u8, std.math.cast(usize, size) orelse return error.FileTooBig);
     _ = try file.readAll(data);
 
     var hash = std.crypto.hash.sha2.Sha256.init(.{});

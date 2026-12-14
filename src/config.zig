@@ -125,7 +125,7 @@ pub fn load(parent_allocator: std.mem.Allocator, env: std.process.EnvMap) !Confi
 
     const size = (try file.stat()).size;
     if (size > 0) {
-        const buffer = try allocator.alloc(u8, size);
+        const buffer = try allocator.alloc(u8, std.math.cast(usize, size) orelse return error.FileTooBig);
         _ = try file.preadAll(buffer, 0);
 
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, buffer, .{});
@@ -199,7 +199,21 @@ pub fn load(parent_allocator: std.mem.Allocator, env: std.process.EnvMap) !Confi
 /// encoder), truncating the file.
 pub fn save(config: *Config) !void {
     const allocator = config.arena.allocator();
-    const file = std.fs.cwd().createFile(config.config_path, .{}) catch |err| {
+    const tmp = try std.fmt.allocPrint(allocator, "{s}.new", .{config.config_path});
+    errdefer std.fs.cwd().deleteFile(tmp) catch {};
+    try saveTo(config, tmp);
+    std.fs.cwd().rename(tmp, config.config_path) catch |err| {
+        std.fs.cwd().deleteFile(tmp) catch {};
+        return err;
+    };
+}
+
+/// Serializes the config to an arbitrary path. Used for the atomic save above
+/// and for a sidecar config that a Windows update helper installs after the
+/// running binary has been replaced.
+pub fn saveTo(config: *Config, path: []const u8) !void {
+    const allocator = config.arena.allocator();
+    const file = std.fs.cwd().createFile(path, .{}) catch |err| {
         return err;
     };
     defer file.close();

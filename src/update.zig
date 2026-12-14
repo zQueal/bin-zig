@@ -41,6 +41,9 @@ pub fn update(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
                 std.log.err("binary {s} is not managed by bin", .{bin});
                 return error.NotManaged;
             };
+            // A name and its explicit path can resolve to the same entry.
+            // Two jobs for one target would race inside saveToDisk.
+            if (bins_to_process.contains(bin)) continue;
             try bins_to_process.put(bin, b);
             try bin_paths.append(allocator, bin);
         }
@@ -100,6 +103,7 @@ pub fn update(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
         .jobs = jobs.items,
     };
     runParallel(CheckCtx, &check_ctx, checkWorker, @min(jobs.items.len, default_update_parallelism));
+    if (check_ctx.alloc_failed) return error.OutOfMemory;
 
     var results = check_ctx.results;
     defer results.deinit(std.heap.smp_allocator);
@@ -158,6 +162,7 @@ pub fn update(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
         .quiet_download = update_jobs.items.len > 1,
     };
     runParallel(UpdateCtx, &update_ctx, updateWorker, @min(update_jobs.items.len, default_update_parallelism));
+    if (update_ctx.alloc_failed) return error.OutOfMemory;
 
     var updated = update_ctx.results;
     defer updated.deinit(std.heap.smp_allocator);
@@ -174,10 +179,12 @@ pub fn update(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
             continue;
         }
         const file = r.file.?;
+        const expanded = try config.expandEnv(allocator, r.bin.path, env);
+        defer allocator.free(expanded);
 
         // Note: Pinned is intentionally NOT preserved here (matches the
         // reference implementation).
-        try config.upsertBinary(conf, .{
+        const updated_bin = config.Binary{
             .path = r.bin.path,
             .remote_name = file.name,
             .version = file.version,
@@ -186,11 +193,20 @@ pub fn update(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
             .provider = r.provider_id,
             .package_path = file.package_path,
             .selected_asset = file.selected_asset,
-        });
+        };
 
-        const expanded = try config.expandEnv(allocator, r.bin.path, env);
-        defer allocator.free(expanded);
-        std.log.info("Done updating {s} to {s}", .{ expanded, cli.green(r.info.version) });
+        if (r.deferred) {
+            // The detached helper has not swapped the running image yet. Keep
+            // the live config untouched and stage the new one in a sidecar;
+            // the helper installs it only after the swap succeeds.
+            try conf.bins.put(updated_bin.path, updated_bin);
+            const sidecar = try install_mod.updaterSidecarPath(allocator, expanded);
+            try config.saveTo(conf, sidecar);
+            std.log.info("Update for {s} staged; it finishes when bin exits", .{expanded});
+        } else {
+            try config.upsertBinary(conf, updated_bin);
+            std.log.info("Done updating {s} to {s}", .{ expanded, cli.green(r.info.version) });
+        }
     }
 
     for (update_failures.items) |f| std.log.warn("{s}", .{f});
@@ -304,6 +320,7 @@ const CheckCtx = struct {
     next: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     mutex: std.Thread.Mutex = .{},
     results: std.ArrayList(CheckResult) = .empty,
+    alloc_failed: bool = false,
 };
 
 fn lessCheckResult(_: void, a: CheckResult, b: CheckResult) bool {
@@ -328,7 +345,9 @@ fn checkWorker(ctx: *CheckCtx) void {
             result.err = err;
             ctx.mutex.lock();
             defer ctx.mutex.unlock();
-            ctx.results.append(ctx.allocator, result) catch {};
+            ctx.results.append(ctx.allocator, result) catch {
+                ctx.alloc_failed = true;
+            };
             continue;
         };
         std.log.debug("Using provider '{s}' for '{s}'", .{ provider.getID(), job.bin.url });
@@ -340,7 +359,9 @@ fn checkWorker(ctx: *CheckCtx) void {
         };
         ctx.mutex.lock();
         defer ctx.mutex.unlock();
-        ctx.results.append(ctx.allocator, result) catch {};
+        ctx.results.append(ctx.allocator, result) catch {
+            ctx.alloc_failed = true;
+        };
     }
 }
 
@@ -364,6 +385,8 @@ const UpdateResult = struct {
     file: ?providers.File = null,
     hash: []const u8 = "",
     provider_id: []const u8 = "",
+    /// Windows set this when the running image forced a deferred swap.
+    deferred: bool = false,
 };
 
 const UpdateCtx = struct {
@@ -378,11 +401,14 @@ const UpdateCtx = struct {
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     mutex: std.Thread.Mutex = .{},
     results: std.ArrayList(UpdateResult) = .empty,
+    alloc_failed: bool = false,
 
     fn add(self: *UpdateCtx, result: UpdateResult) void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        self.results.append(self.allocator, result) catch {};
+        self.results.append(self.allocator, result) catch {
+            self.alloc_failed = true;
+        };
     }
 
     fn fail(self: *UpdateCtx, result: UpdateResult, err: anyerror, message: []const u8) void {
@@ -425,7 +451,7 @@ fn updateWorker(ctx: *UpdateCtx) void {
             continue;
         };
 
-        const hash = install_mod.saveToDisk(ctx.allocator, ctx.env, file.name, file.version, file.data, job.bin.path, true) catch |err| {
+        const hash = install_mod.saveToDisk(ctx.allocator, ctx.env, file.name, file.version, file.data, job.bin.path, true, &result.deferred) catch |err| {
             ctx.fail(result, err, std.fmt.allocPrint(ctx.allocator, "Error while saving {s}: {s}", .{ job.path, @errorName(err) }) catch "");
             continue;
         };

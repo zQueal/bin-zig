@@ -13,18 +13,21 @@ runtime dependencies and Zig 0.15.2.
 ## Build
 
 ```bash
-# Windows / macOS / Linux
-zig build -Doptimize=ReleaseSafe        # binary at zig-out/bin/bin
+# Windows x86_64
+zig build -Doptimize=ReleaseSafe        # binary at zig-out/bin/bin.exe
 
-# cross-compile to Linux from anywhere
-zig build -Dtarget=x86_64-linux
-zig build -Dtarget=aarch64-linux
+# Windows x86
+zig build -Dtarget=x86-windows-gnu -Doptimize=ReleaseSafe
+
+# Linux x86_64 / x86 (static musl)
+zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe
+zig build -Dtarget=x86-linux-musl -Doptimize=ReleaseSafe
 
 # Android arm64 (no NDK needed; Zig bundles the sysroot)
 zig build -Dtarget=aarch64-linux-android -Doptimize=ReleaseSafe
 ```
 
-`zig build test` runs the unit test suite (config, providers, goinstall,
+`zig build test` runs the 106-test suite (config, providers, goinstall,
 checksum, cli, assets, download, http_util, github, install, update).
 
 On Windows you can also use `just install-zig` to fetch Zig 0.15.2 and
@@ -215,6 +218,7 @@ installed and logged in, its token is used
   supports ranges, with one client and inactivity watchdog per chunk; servers
   that ignore ranges fall back to one streamed request. Multi-binary updates
   suppress the per-chunk terminal redraw so progress lines do not interleave.
+  Signed redirect URLs and chunk details appear only with `--debug`.
   The reference buffers every release in a single in-memory request.
 - Updating a binary that is still running: Windows will not rename a mapped
   image, so moving the running `bin.exe` aside fails with `Access is denied`

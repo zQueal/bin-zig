@@ -97,7 +97,7 @@ pub const GoInstall = struct {
         const file = try std.fs.openFileAbsolute(bin_path, .{});
         defer file.close();
         const size = (try file.stat()).size;
-        const data = try allocator.alloc(u8, size);
+        const data = try allocator.alloc(u8, std.math.cast(usize, size) orelse return error.FileTooBig);
         errdefer allocator.free(data);
         _ = try file.readAll(data);
 
