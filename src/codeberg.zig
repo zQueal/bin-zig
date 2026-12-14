@@ -33,6 +33,7 @@ pub const Codeberg = struct {
                 if (std.mem.eql(u8, seg, "releases")) {
                     var parts = std.ArrayList([]const u8).empty;
                     defer parts.deinit(allocator);
+                    if (i + 2 > segments.items.len) break;
                     for (segments.items[i + 2 ..]) |p| try parts.append(allocator, p);
                     tag = try std.mem.join(allocator, "/", parts.items);
                     break;
@@ -163,6 +164,7 @@ pub const Codeberg = struct {
         const url = try std.fmt.allocPrint(allocator, "{s}/releases/latest", .{ try self.repoApi(allocator) });
         defer allocator.free(url);
         const release = try http_util.getJson(allocator, client, url, self.authHeaders(allocator));
+        if (release != .object) return error.InvalidResponse;
         var version: []const u8 = "";
         var html_url: []const u8 = "";
         if (release.object.get("tag_name")) |t| {

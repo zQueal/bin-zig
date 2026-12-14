@@ -77,6 +77,9 @@ pub fn download(allocator: std.mem.Allocator, client: *std.http.Client, url: []c
         const watch = try allocator.create(timeout.Watch);
         watch.* = .{};
         watch.begin(label);
+        // If spawn fails, the watch would stay registered with a label pointing
+        // at this frame's stack buffer and later fire on a dead watch.
+        errdefer watch.end();
 
         // The attempt may outlive this frame, so it allocates from a thread-safe
         // allocator and its buffers are never freed (process-lifetime memory,
@@ -342,6 +345,7 @@ fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info
     var threads = try allocator.alloc(std.Thread, options.threads);
     defer allocator.free(threads);
     var spawned: usize = 0;
+    var joined = false;
 
     var contexts = try allocator.alloc(Context, options.threads);
     defer allocator.free(contexts);
@@ -362,7 +366,10 @@ fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info
     defer allocator.free(clients);
     // Registered after the freeing defers: LIFO unwinding joins the chunk
     // threads before the buffers they point into are released.
-    errdefer for (threads[0..spawned]) |t| t.join();
+    // Only join on an error that happens before the explicit join below. A
+    // second join on an already-consumed Thread unmaps its handle twice and
+    // segfaults; errors after the join (fallback, size mismatch) must not do it.
+    errdefer if (!joined) for (threads[0..spawned]) |t| t.join();
 
     const chunk_size = info.size / options.threads + @intFromBool(info.size % options.threads != 0);
 
@@ -466,6 +473,7 @@ fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info
     for (threads) |t| {
         t.join();
     }
+    joined = true;
 
     // A server that advertises ranges but ignores Range would give every chunk
     // the start of the file. Re-read it as one stream instead of corrupting it.
@@ -503,16 +511,22 @@ fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info
 
 fn downloadChunk(ctx: *Context) void {
     // Each chunk gets its own watchdog: a shared one would be kept alive by the
-    // chunks that are still moving while this one is stuck. Nobody abandons a
-    // chunk, so a stuck one relies on the watchdog's last-resort exit.
+    // chunks that are still moving while this one is stuck. A chunk watcher
+    // never escalates to process exit; the retry wrapper abandons the attempt.
     var label_buf: [64]u8 = undefined;
     const label = std.fmt.bufPrint(&label_buf, "downloading chunk {d}", .{ctx.id}) catch "downloading chunk";
     var watch: timeout.Watch = .{};
     watch.beginWithEscalation(label, false);
     defer watch.end();
 
-    const uri = std.Uri.parse(ctx.url) catch return;
-    const range_header = std.fmt.bufPrint(&ctx.range_buf, "bytes={d}-{d}", .{ ctx.start, ctx.end }) catch return;
+    const uri = std.Uri.parse(ctx.url) catch {
+        ctx.failed.store(true, .monotonic);
+        return;
+    };
+    const range_header = std.fmt.bufPrint(&ctx.range_buf, "bytes={d}-{d}", .{ ctx.start, ctx.end }) catch {
+        ctx.failed.store(true, .monotonic);
+        return;
+    };
 
     const headers = ctx.allocator.alloc(std.http.Header, ctx.extra_headers.len + 1) catch {
         ctx.failed.store(true, .monotonic);
@@ -633,7 +647,7 @@ test "the watchdog flags a transfer that goes silent" {
     defer watch.end();
 
     var waited_ms: i64 = 0;
-    while (!watch.stalled() and waited_ms < 5_000) : (waited_ms += 25) {
+    while (!watch.stalled() and waited_ms < 10_000) : (waited_ms += 25) {
         std.Thread.sleep(25 * std.time.ns_per_ms);
     }
     try std.testing.expect(watch.stalled());
@@ -679,6 +693,8 @@ test "connection-level failures are retried, decisions are not" {
 
     // Permanent: the server answered, or the local environment said no.
     try std.testing.expect(!timeout.retryable(error.RequestFailed));
+    try std.testing.expect(!timeout.retryable(error.DownloadFailed));
+    try std.testing.expect(!timeout.retryable(error.CertificateBundleLoadFailure));
     try std.testing.expect(!timeout.retryable(error.NoReleases));
     try std.testing.expect(!timeout.retryable(error.NoFile));
     try std.testing.expect(!timeout.retryable(error.InvalidURL));

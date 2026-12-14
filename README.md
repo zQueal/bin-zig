@@ -27,7 +27,7 @@ zig build -Dtarget=x86-linux-musl -Doptimize=ReleaseSafe
 zig build -Dtarget=aarch64-linux-android -Doptimize=ReleaseSafe
 ```
 
-`zig build test` runs the 106-test suite (config, providers, goinstall,
+`zig build test` runs the 110-test suite (config, providers, goinstall,
 checksum, cli, assets, download, http_util, github, install, update).
 
 On Windows you can also use `just install-zig` to fetch Zig 0.15.2 and

@@ -35,6 +35,7 @@ pub const GitHub = struct {
                 if (std.mem.eql(u8, seg, "releases")) {
                     var parts = std.ArrayList([]const u8).empty;
                     defer parts.deinit(allocator);
+                    if (i + 2 > segments.items.len) break;
                     for (segments.items[i + 2 ..]) |p| try parts.append(allocator, p);
                     tag = try std.mem.join(allocator, "/", parts.items);
                     break;
@@ -129,6 +130,7 @@ pub const GitHub = struct {
             };
         }
 
+        if (release_json != .object) return error.InvalidResponse;
         var version: []const u8 = "";
         var html_url: []const u8 = "";
         if (release_json.object.get("tag_name")) |t| {
@@ -185,6 +187,7 @@ pub const GitHub = struct {
             defer allocator.free(url);
             release_json = try http_util.getJson(allocator, client, url, self.authHeaders(allocator));
         }
+        if (release_json != .object) return error.InvalidResponse;
         var version: []const u8 = "";
         var html_url: []const u8 = "";
         if (release_json.object.get("tag_name")) |t| {

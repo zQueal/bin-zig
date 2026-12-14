@@ -61,10 +61,12 @@ pub fn isDir(path: []const u8) bool {
 pub fn getConfigPath(allocator: std.mem.Allocator, env: std.process.EnvMap) ![]const u8 {
     if (env.get("BIN_CONFIG")) |c| {
         if (c.len > 0) {
-            if (std.fs.cwd().statFile(c)) |_| {
+            if (std.fs.cwd().statFile(c)) |stat| {
+                if (stat.kind == .directory) return error.IsDir;
                 return try allocator.dupe(u8, c);
             } else |err| switch (err) {
                 error.FileNotFound => return err,
+                error.IsDir => return err,
                 else => return try allocator.dupe(u8, c),
             }
         }
@@ -126,9 +128,9 @@ pub fn load(parent_allocator: std.mem.Allocator, env: std.process.EnvMap) !Confi
     const size = (try file.stat()).size;
     if (size > 0) {
         const buffer = try allocator.alloc(u8, std.math.cast(usize, size) orelse return error.FileTooBig);
-        _ = try file.preadAll(buffer, 0);
+        const read = try file.preadAll(buffer, 0);
 
-        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, buffer, .{});
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, buffer[0..read], .{});
         defer parsed.deinit();
 
         const root = parsed.value;
@@ -199,7 +201,7 @@ pub fn load(parent_allocator: std.mem.Allocator, env: std.process.EnvMap) !Confi
 /// encoder), truncating the file.
 pub fn save(config: *Config) !void {
     const allocator = config.arena.allocator();
-    const tmp = try std.fmt.allocPrint(allocator, "{s}.new", .{config.config_path});
+    const tmp = try configTempPath(allocator, config.config_path);
     errdefer std.fs.cwd().deleteFile(tmp) catch {};
     try saveTo(config, tmp);
     std.fs.cwd().rename(tmp, config.config_path) catch |err| {
@@ -207,6 +209,23 @@ pub fn save(config: *Config) !void {
         return err;
     };
 }
+
+/// Two processes can save at the same time; a fixed `.new` name would let one
+/// rename another's half-written config over the real file.
+fn configTempPath(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
+    const builtin = @import("builtin");
+    const pid: u32 = switch (builtin.os.tag) {
+        .windows => std.os.windows.GetCurrentProcessId(),
+        .linux => @intCast(std.os.linux.getpid()),
+        else => 0, // timestamp + counter still make the name unique
+    };
+    const stamp: u64 = @truncate(@as(u128, @bitCast(std.time.nanoTimestamp())));
+    return std.fmt.allocPrint(allocator, "{s}.{d}.{d}.{d}.new", .{
+        path, pid, stamp, save_counter.fetchAdd(1, .monotonic),
+    });
+}
+
+var save_counter: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 
 /// Serializes the config to an arbitrary path. Used for the atomic save above
 /// and for a sidecar config that a Windows update helper installs after the

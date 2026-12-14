@@ -169,6 +169,7 @@ pub fn update(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
     std.mem.sort(UpdateResult, updated.items, {}, lessUpdateResult);
 
     var first_err: ?anyerror = null;
+    var deferred_any = false;
     for (updated.items) |r| {
         if (r.err) |err| {
             if (opts.continue_on_error) {
@@ -178,7 +179,7 @@ pub fn update(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
             }
             continue;
         }
-        const file = r.file.?;
+        const file = r.file orelse return error.MissingResult;
         const expanded = try config.expandEnv(allocator, r.bin.path, env);
         defer allocator.free(expanded);
 
@@ -197,16 +198,21 @@ pub fn update(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
 
         if (r.deferred) {
             // The detached helper has not swapped the running image yet. Keep
-            // the live config untouched and stage the new one in a sidecar;
-            // the helper installs it only after the swap succeeds.
+            // the live config untouched; one sidecar is written for the whole
+            // batch below after every deferred entry has been merged.
             try conf.bins.put(updated_bin.path, updated_bin);
-            const sidecar = try install_mod.updaterSidecarPath(allocator, expanded);
-            try config.saveTo(conf, sidecar);
+            deferred_any = true;
             std.log.info("Update for {s} staged; it finishes when bin exits", .{expanded});
         } else {
             try config.upsertBinary(conf, updated_bin);
             std.log.info("Done updating {s} to {s}", .{ expanded, cli.green(r.info.version) });
         }
+    }
+
+    if (deferred_any) {
+        const sidecar = try install_mod.updateSidecarPath(allocator, conf.config_path);
+        errdefer std.fs.cwd().deleteFile(sidecar) catch {};
+        try config.saveTo(conf, sidecar);
     }
 
     for (update_failures.items) |f| std.log.warn("{s}", .{f});

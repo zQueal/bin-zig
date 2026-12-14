@@ -197,6 +197,9 @@ pub fn getBody(allocator: std.mem.Allocator, client: *std.http.Client, url: []co
         const watch = try allocator.create(timeout.Watch);
         watch.* = .{};
         watch.begin(label);
+        // A failed spawn must not leave a registered watch pointing at this
+        // frame's label buffer.
+        errdefer watch.end();
 
         // The attempt may outlive this frame (an abandoned one parks in the
         // kernel until exit), so it must not allocate from `allocator`: it uses

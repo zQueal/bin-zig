@@ -1003,22 +1003,28 @@ const testing = std.testing;
 
 test "assets: sanitizeName strips arch tokens (platform-independent)" {
     const allocator = testing.allocator;
-    // "amd64"/"x64" appear in the arch keyword list on every platform.
-    const out = try sanitizeName(allocator, "bin_amd64", "v0.0.1");
+    const arch = utils.getArchKeywords()[0];
+    const name = try std.fmt.allocPrint(allocator, "bin_{s}", .{arch});
+    defer allocator.free(name);
+    const out = try sanitizeName(allocator, name, "v0.0.1");
     defer allocator.free(out);
     try testing.expectEqualStrings("bin", out);
 }
 
 test "assets: sanitizeName keeps extensions" {
     const allocator = testing.allocator;
-    const out = try sanitizeName(allocator, "launchpad-x64.exe", "v1.0.0");
+    const name = try std.fmt.allocPrint(allocator, "launchpad-{s}.exe", .{utils.getArchKeywords()[0]});
+    defer allocator.free(name);
+    const out = try sanitizeName(allocator, name, "v1.0.0");
     defer allocator.free(out);
     try testing.expectEqualStrings("launchpad.exe", out);
 }
 
 test "assets: sanitizeName strips version with and without v" {
     const allocator = testing.allocator;
-    const out = try sanitizeName(allocator, "mytool-v1.2.3-amd64", "v1.2.3");
+    const name = try std.fmt.allocPrint(allocator, "mytool-v1.2.3-{s}", .{utils.getArchKeywords()[0]});
+    defer allocator.free(name);
+    const out = try sanitizeName(allocator, name, "v1.2.3");
     defer allocator.free(out);
     try testing.expectEqualStrings("mytool", out);
 }
@@ -1028,7 +1034,9 @@ test "assets: sanitizeName is platform-scoped like the reference" {
     // On a Windows build the "linux" keyword is not in the OS list, so the
     // "-linux" token survives — exactly like the Go implementation.
     const builtin = @import("builtin");
-    const out = try sanitizeName(allocator, "tool-linux-amd64", "v1.0.0");
+    const name = try std.fmt.allocPrint(allocator, "tool-linux-{s}", .{utils.getArchKeywords()[0]});
+    defer allocator.free(name);
+    const out = try sanitizeName(allocator, name, "v1.0.0");
     defer allocator.free(out);
     if (builtin.os.tag == .windows) {
         try testing.expectEqualStrings("tool-linux", out);

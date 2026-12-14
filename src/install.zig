@@ -114,6 +114,14 @@ pub fn saveToDisk(allocator: std.mem.Allocator, env: std.process.EnvMap, name: [
             // The caller is told so it can stage the config sidecar instead of
             // claiming the swap already happened.
             if (@import("builtin").os.tag == .windows and err == error.AccessDenied) {
+                if (deferred == null) {
+                    // Only `bin update` can stage the config sidecar that the
+                    // helper installs. Without that hand-off, recording a new
+                    // version here would lie if the helper later failed.
+                    std.log.err("cannot replace the running image here; use 'bin update' to update this binary", .{});
+                    std.fs.cwd().deleteFile(new_path) catch {};
+                    return error.AccessDenied;
+                }
                 try scheduleFinish(allocator, env, epath, new_path, old_path);
                 if (deferred) |d| d.* = true;
                 return hash;
@@ -140,13 +148,10 @@ pub fn saveToDisk(allocator: std.mem.Allocator, env: std.process.EnvMap, name: [
     return hash;
 }
 
-/// Sidecar that carries the pending config while the update helper waits for
-/// the owner process to exit. The helper renames it over config.json only
-/// after the binary swap succeeded.
-pub fn updaterSidecarPath(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
-    const dir = std.fs.path.dirname(path) orelse ".";
-    const base = std.fs.path.basename(path);
-    return std.fmt.allocPrint(allocator, "{s}{c}.{s}.updater.config", .{ dir, std.fs.path.sep, base });
+/// One sidecar for the whole update batch: it carries every deferred entry so
+/// helpers for different binaries cannot overwrite each other's config.
+pub fn updateSidecarPath(allocator: std.mem.Allocator, config_path: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(allocator, "{s}.update.new", .{config_path});
 }
 
 /// Copies the staged binary under a different name and launches it as a
@@ -157,8 +162,8 @@ fn scheduleFinish(allocator: std.mem.Allocator, env: std.process.EnvMap, epath: 
     const dir = std.fs.path.dirname(epath) orelse ".";
     const base = std.fs.path.basename(epath);
     const helper = try std.fmt.allocPrint(allocator, "{s}{c}.{s}.updater.exe", .{ dir, std.fs.path.sep, base });
-    const sidecar = try updaterSidecarPath(allocator, epath);
     const config_path = config.getConfigPath(allocator, env) catch "";
+    const sidecar = if (config_path.len > 0) try updateSidecarPath(allocator, config_path) else "";
 
     std.fs.cwd().deleteFile(helper) catch {};
     try std.fs.cwd().copyFile(new_path, std.fs.cwd(), helper, .{});
@@ -194,15 +199,27 @@ pub fn finishUpdate(allocator: std.mem.Allocator, args: []const []const u8) !voi
     const dir = std.fs.path.dirname(epath) orelse return error.InvalidArgument;
     const base = std.fs.path.basename(epath);
     const expected_helper = try std.fmt.allocPrint(allocator, ".{s}.updater.exe", .{base});
-    const expected_sidecar = try std.fmt.allocPrint(allocator, ".{s}.updater.config", .{base});
-    for ([_][]const u8{ new_path, old_path, helper }) |p| {
+    const expected_new = try std.fmt.allocPrint(allocator, ".{s}.new", .{base});
+    const old_prefix = try std.fmt.allocPrint(allocator, ".{s}.old", .{base});
+    for ([_][]const u8{ new_path, old_path, helper, sidecar }) |p| {
+        if (p.len == 0) continue;
         const d = std.fs.path.dirname(p) orelse return error.InvalidArgument;
-        if (!std.mem.eql(u8, d, dir)) return error.InvalidArgument;
+        const want_dir = if (std.mem.eql(u8, p, sidecar) and config_path.len > 0)
+            (std.fs.path.dirname(config_path) orelse return error.InvalidArgument)
+        else
+            dir;
+        if (!std.mem.eql(u8, d, want_dir)) return error.InvalidArgument;
     }
+    if (!std.mem.eql(u8, std.fs.path.basename(new_path), expected_new)) return error.InvalidArgument;
+    if (!std.mem.startsWith(u8, std.fs.path.basename(old_path), old_prefix)) return error.InvalidArgument;
     if (!std.mem.eql(u8, std.fs.path.basename(helper), expected_helper)) return error.InvalidArgument;
-    if (!std.mem.eql(u8, std.fs.path.basename(sidecar), expected_sidecar)) return error.InvalidArgument;
+    if (sidecar.len > 0) {
+        const expected_sidecar = try std.fmt.allocPrint(allocator, "{s}.update.new", .{std.fs.path.basename(config_path)});
+        if (!std.mem.eql(u8, std.fs.path.basename(sidecar), expected_sidecar)) return error.InvalidArgument;
+    }
 
-    errdefer if (sidecar.len > 0) std.fs.cwd().deleteFile(sidecar) catch {};
+    var swapped = false;
+    errdefer if (!swapped and sidecar.len > 0) std.fs.cwd().deleteFile(sidecar) catch {};
 
     const max_waits: usize = 600; // 60 seconds at 100ms per retry
     var waits: usize = 0;
@@ -221,6 +238,7 @@ pub fn finishUpdate(allocator: std.mem.Allocator, args: []const []const u8) !voi
         std.fs.cwd().rename(old_path, epath) catch {};
         return err;
     };
+    swapped = true;
     std.fs.cwd().deleteFile(old_path) catch {};
 
     if (sidecar.len > 0 and config_path.len > 0) {
@@ -380,4 +398,16 @@ test "saveToDisk: reclaims the plain .old sibling when it can be deleted" {
     // behind.
     try std.testing.expect(!fileExists(plain));
     try std.testing.expect(!fileExists(stepped));
+}
+
+test "finishUpdate rejects malformed hidden-command arguments" {
+    try std.testing.expectError(error.InvalidArgument, finishUpdate(std.testing.allocator, &.{}));
+    try std.testing.expectError(error.InvalidArgument, finishUpdate(std.testing.allocator, &.{ "a", "b" }));
+}
+
+test "updateSidecarPath is one path for the whole batch" {
+    const allocator = std.testing.allocator;
+    const path = try updateSidecarPath(allocator, "C:\\tmp\\config.json");
+    defer allocator.free(path);
+    try std.testing.expectEqualStrings("C:\\tmp\\config.json.update.new", path);
 }

@@ -59,6 +59,7 @@ pub const HashiCorp = struct {
     /// ties, then fetches its release metadata.
     fn latestRelease(self: *const HashiCorp, allocator: std.mem.Allocator, client: *std.http.Client) !std.json.Value {
         const repo = try self.listReleases(allocator, client);
+        if (repo != .object) return error.InvalidResponse;
         const versions = repo.object.get("versions") orelse return error.NoReleases;
         if (versions != .object or versions.object.count() == 0) {
             std.log.err("no releases found for {s}", .{self.repo});
@@ -117,6 +118,7 @@ pub const HashiCorp = struct {
             release_json = try self.getRelease(allocator, client, version);
         }
 
+        if (release_json != .object) return error.InvalidResponse;
         var release_version: []const u8 = "";
         if (release_json.object.get("version")) |v| {
             if (v == .string) release_version = v.string;
@@ -153,6 +155,7 @@ pub const HashiCorp = struct {
     pub fn getLatestVersion(self: *const HashiCorp, allocator: std.mem.Allocator, client: *std.http.Client) !providers.Latest {
         std.log.debug("Getting latest release for {s}", .{self.repo});
         const release = try self.latestRelease(allocator, client);
+        if (release != .object) return error.InvalidResponse;
         var version: []const u8 = "";
         if (release.object.get("version")) |v| {
             if (v == .string) version = v.string;

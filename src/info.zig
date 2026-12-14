@@ -16,8 +16,7 @@ pub fn info(allocator: std.mem.Allocator) !void {
     // Process-lifetime and thread-safe: a stalled attempt can be abandoned while
     // still inside this client (see timeout.zig), so it is never torn down, and
     // its allocator must be safe to use from the attempt threads.
-    var client = http_util.initClient(std.heap.smp_allocator);
-    try client.ca_bundle.rescan(std.heap.smp_allocator);
+    var client = http_util.initClientWithCerts(std.heap.smp_allocator);
 
     const github_token = github.defaultToken(allocator) catch "";
     const gitlab_token = std.process.getEnvVarOwned(allocator, "GITLAB_TOKEN") catch "";
@@ -84,6 +83,7 @@ fn getGithubRateLimit(allocator: std.mem.Allocator, client: *std.http.Client, to
     }
 
     const parsed = try http_util.getJson(allocator, client, url, headers.items);
+    if (parsed != .object) return error.InvalidResponse;
 
     var result = RateLimitInfo{ .provider = "GitHub", .endpoint = url };
     if (parsed.object.get("resources")) |resources| {
@@ -91,10 +91,10 @@ fn getGithubRateLimit(allocator: std.mem.Allocator, client: *std.http.Client, to
             if (resources.object.get("core")) |core| {
                 if (core == .object) {
                     if (core.object.get("limit")) |l| {
-                        if (l == .integer) result.limit = @intCast(l.integer);
+                        if (l == .integer) result.limit = std.math.cast(u64, l.integer);
                     }
                     if (core.object.get("remaining")) |r| {
-                        if (r == .integer) result.remaining = @intCast(r.integer);
+                        if (r == .integer) result.remaining = std.math.cast(u64, r.integer);
                     }
                     if (core.object.get("reset")) |reset| {
                         if (reset == .integer) result.reset = @intCast(reset.integer);

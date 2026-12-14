@@ -55,6 +55,7 @@ pub fn main() !void {
     while (args_iter.next()) |a| try args.append(allocator, a);
 
     var exit_code: u8 = 0;
+    if (args.items.len == 0) return; // raw execve with argc=0
     run(allocator, env, args.items[1..]) catch |err| {
         exit_code = switch (err) {
             error.DryRunExit => 3,
@@ -69,8 +70,10 @@ pub fn main() !void {
 fn run(allocator: std.mem.Allocator, env: std.process.EnvMap, args: []const []const u8) !void {
     // Hidden update helper: dispatch before flag filtering so a path that
     // looks like a global flag is never stripped from the arguments.
-    if (args.len > 0 and std.mem.eql(u8, args[0], install_cmd.finish_flag)) {
-        return install_cmd.finishUpdate(allocator, args[1..]);
+    for (args, 0..) |a, idx| {
+        if (std.mem.eql(u8, a, install_cmd.finish_flag)) {
+            return install_cmd.finishUpdate(allocator, args[idx + 1 ..]);
+        }
     }
     // Global flags (cobra persistent flags: they may appear anywhere, including
     // after the command).
@@ -89,8 +92,11 @@ fn run(allocator: std.mem.Allocator, env: std.process.EnvMap, args: []const []co
         if (std.mem.eql(u8, a, "--timeout") or std.mem.eql(u8, a, "--retries")) {
             try global_flags.append(allocator, a);
             if (i + 1 < args.len) {
-                i += 1;
-                try global_flags.append(allocator, args[i]);
+                // Do not swallow a URL that happens to follow the flag.
+                if (std.fmt.parseInt(u32, args[i + 1], 10) catch null) |_| {
+                    i += 1;
+                    try global_flags.append(allocator, args[i]);
+                }
             }
             continue;
         }

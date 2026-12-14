@@ -11,12 +11,19 @@ fn stdoutWriter() std.fs.File.Writer {
 }
 
 /// Reads one line from stdin, trimming trailing whitespace. Returns null on EOF.
-fn readLine(allocator: std.mem.Allocator) !?[]const u8 {
-    var buf: [4096]u8 = undefined;
-    var stdin = std.fs.File.stdin().reader(&buf);
-    const line = try stdin.interface.takeDelimiter('\n') orelse return null;
+/// The reader is shared: a fresh reader per prompt would discard lines it had
+/// already buffered from a piped/pasted multi-line answer.
+pub fn readLine(allocator: std.mem.Allocator) !?[]const u8 {
+    stdin_mutex.lock();
+    defer stdin_mutex.unlock();
+    if (stdin_reader == null) stdin_reader = std.fs.File.stdin().reader(&stdin_buf);
+    const line = try stdin_reader.?.interface.takeDelimiter('\n') orelse return null;
     return try allocator.dupe(u8, std.mem.trimRight(u8, line, " \t\r\n"));
 }
+
+var stdin_buf: [4096]u8 = undefined;
+var stdin_reader: ?std.fs.File.Reader = null;
+var stdin_mutex: std.Thread.Mutex = .{};
 
 /// Select prompts the user which of the available options is the desired one
 /// through STDIN and returns the selected one (mirrors options.Select).

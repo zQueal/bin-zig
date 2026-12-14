@@ -80,7 +80,8 @@ pub const Watch = struct {
     /// `registry_mutex`, since the monitor reads it while the transfer thread is
     /// blocked inside that very request and cannot synchronise itself.
     request: ?*const std.http.Client.Request = null,
-    active: bool = false,
+    /// Owner threads and the monitor both touch this; keep it atomic.
+    active: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Written by the monitor thread, read by the thread waiting for an
     /// attempt; must be atomic.
     tripped: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -102,16 +103,16 @@ pub const Watch = struct {
             .escalate = escalate,
         };
         if (stall_seconds == 0) return;
-        self.active = true;
+        self.active.store(true, .release);
         addWatch(self); // clears `active` again if the registry cannot take it
     }
 
     /// Disarms the watchdog after an attempt that finished. Safe to call on a
     /// watch that never armed or was already abandoned.
     pub fn end(self: *Watch) void {
-        if (!self.active) return;
+        if (!self.active.load(.acquire)) return;
         removeWatch(self);
-        self.active = false;
+        self.active.store(false, .release);
     }
 
     /// Stops watching an attempt whose thread is being abandoned: the caller is
@@ -119,14 +120,14 @@ pub const Watch = struct {
     /// process exit on its behalf. The abandoned thread may keep calling
     /// `touch()`/`trackRequest()`; both are no-ops once the watch is inactive.
     pub fn abandon(self: *Watch) void {
-        if (!self.active) return;
+        if (!self.active.load(.acquire)) return;
         removeWatch(self);
-        self.active = false;
+        self.active.store(false, .release);
     }
 
     /// Records progress. Called after every successful read/write.
     pub fn touch(self: *Watch) void {
-        if (!self.active) return;
+        if (!self.active.load(.acquire)) return;
         self.last.store(monotonicMillis(), .release);
     }
 
@@ -134,7 +135,7 @@ pub const Watch = struct {
     /// can interrupt its socket. Call it for every step that starts a new
     /// connection: following a redirect swaps in a fresh one.
     pub fn trackRequest(self: *Watch, req: *const std.http.Client.Request) void {
-        if (!self.active) return;
+        if (!self.active.load(.acquire)) return;
         registry_mutex.lock();
         defer registry_mutex.unlock();
         self.request = req;
@@ -144,7 +145,7 @@ pub const Watch = struct {
     /// armed for the rest of a multi-step transfer (a range probe followed by
     /// chunk downloads), and interrupting a freed request crashes the monitor.
     pub fn untrackRequest(self: *Watch) void {
-        if (!self.active) return;
+        if (!self.active.load(.acquire)) return;
         registry_mutex.lock();
         defer registry_mutex.unlock();
         self.request = null;
@@ -192,7 +193,7 @@ fn addWatch(w: *Watch) void {
 
     if (registry_len == max_watches) {
         std.log.warn("stall watchdog is full ({d} transfers); timeout disabled for this one", .{max_watches});
-        w.active = false;
+        w.active.store(false, .release);
         return;
     }
     registry[registry_len] = w;
@@ -202,7 +203,11 @@ fn addWatch(w: *Watch) void {
     monitor_started = true;
     const thread = std.Thread.spawn(.{}, monitorLoop, .{}) catch |err| {
         std.log.warn("stall watchdog disabled (cannot spawn its thread: {s})", .{@errorName(err)});
-        w.active = false;
+        w.active.store(false, .release);
+        // Roll back the insertion and allow a later transfer to retry the
+        // monitor thread; otherwise all future watches go unscanned forever.
+        monitor_started = false;
+        registry_len -= 1;
         return;
     };
     thread.detach();
@@ -249,7 +254,7 @@ fn monitorLoop() void {
         registry_mutex.lock();
         const now = monotonicMillis();
         for (registry[0..registry_len]) |w| {
-            if (!w.active) continue;
+            if (!w.active.load(.acquire)) continue;
 
             if (!w.tripped.load(.monotonic)) {
                 if (@as(u64, now -% w.last.load(.acquire)) < @as(u64, stall_seconds) * 1000) continue;
@@ -265,7 +270,7 @@ fn monitorLoop() void {
                 if (!w.escalate) {
                     // A chunk belongs to an attempt the caller may abandon;
                     // never let one parked chunk kill the whole process.
-                    w.active = false;
+                    w.active.store(false, .release);
                     removeWatchLocked(w);
                 }
                 continue;

@@ -121,6 +121,7 @@ pub const GitLab = struct {
             release_json = try http_util.getJson(allocator, client, url, self.authHeaders(allocator));
         }
 
+        if (release_json != .object) return error.InvalidResponse;
         var version: []const u8 = "";
         if (release_json.object.get("tag_name")) |t| {
                     if (t == .string) {
@@ -137,6 +138,7 @@ pub const GitLab = struct {
         var project_is_public = true;
         var packages_enabled = false;
         if (http_util.getJson(allocator, client, try self.projectApi(allocator), self.authHeaders(allocator))) |project| {
+            if (project != .object) return error.InvalidResponse;
             if (project.object.get("visibility")) |vis| {
                 if (vis == .string and vis.string.len > 0 and !std.mem.eql(u8, vis.string, "public")) project_is_public = false;
             }
@@ -330,12 +332,14 @@ pub const GitLab = struct {
             // releases[0] as highestTagName when no semver versions parse).
             var first_tag: []const u8 = "";
             var first_url: []const u8 = "";
-            if (releases.array.items[0].object.get("tag_name")) |t| {
+            const first = releases.array.items[0];
+            if (first != .object) return error.InvalidResponse;
+            if (first.object.get("tag_name")) |t| {
                     if (t == .string) {
                         first_tag = t.string;
                     }
                 }
-            if (releases.array.items[0].object.get("commit")) |c| {
+            if (first.object.get("commit")) |c| {
                 if (c == .object) {
                     if (c.object.get("web_url")) |w| {
                     if (w == .string) {
