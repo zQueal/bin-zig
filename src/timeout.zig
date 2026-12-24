@@ -40,7 +40,6 @@
 //! `--retries <n>` / `BIN_RETRIES`.
 
 const std = @import("std");
-const builtin = @import("builtin");
 
 /// Default inactivity budget in seconds. No legitimate transfer is silent for
 /// this long, and it is short enough to fail before a user gives up on it.

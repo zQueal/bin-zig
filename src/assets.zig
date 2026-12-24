@@ -289,7 +289,7 @@ pub const Filter = struct {
     pub fn processURL(self: *Filter, allocator: std.mem.Allocator, client: *std.http.Client, gf: FilteredAsset) !ProcessedFile {
         self.name = gf.name;
         std.log.debug("Checking binary from {s}", .{gf.url});
-        std.log.info("Starting download of {s}", .{gf.url});
+        std.log.debug("Starting download of {s}", .{gf.url});
         const data = try download_mod.downloadToMemory(allocator, client, gf.url, .{
             .extra_headers = gf.extra_headers,
             .show_progress = !self.opts.quiet_download,
@@ -485,7 +485,7 @@ pub const Filter = struct {
             allocator.free(candidate);
         }
         if (work_dir.len == 0) return error.TempDirConflict;
-        defer deleteDirRecursive(work_dir) catch {};
+        defer std.fs.cwd().deleteTree(work_dir) catch {};
 
         const zip_path = try std.fs.path.join(allocator, &[_][]const u8{ work_dir, "archive.zip" });
         defer allocator.free(zip_path);
@@ -719,20 +719,6 @@ fn collectZipEntries(allocator: std.mem.Allocator, dir: []const u8, prefix: []co
             try out.append(allocator, .{ .name = try allocator.dupe(u8, rel), .mode = mode });
         }
     }
-}
-
-fn deleteDirRecursive(path: []const u8) !void {
-    var dir = try std.fs.cwd().openDir(path, .{ .iterate = true });
-    defer dir.close();
-    var it = dir.iterate();
-    while (try it.next()) |entry| {
-        if (entry.kind == .directory) {
-            try deleteDirRecursive(try std.fs.path.join(std.heap.page_allocator, &[_][]const u8{ path, entry.name }));
-        } else {
-            std.fs.cwd().deleteFile(try std.fs.path.join(std.heap.page_allocator, &[_][]const u8{ path, entry.name })) catch {};
-        }
-    }
-    std.fs.cwd().deleteDir(path) catch {};
 }
 
 // ---------------------------------------------------------------------------

@@ -1,8 +1,6 @@
 const std = @import("std");
-const cli = @import("cli.zig");
 const http_util = @import("http_util.zig");
 const timeout = @import("timeout.zig");
-const utils = @import("utils.zig");
 
 pub const DownloadOptions = struct {
     threads: u32 = 4,
@@ -283,9 +281,12 @@ fn downloadStreaming(allocator: std.mem.Allocator, client: *std.http.Client, url
     var writer = file.writerStreaming(&write_buf);
 
     var buf: [8192]u8 = undefined;
-    var stdout_buf: [128]u8 = undefined;
+    var stdout_buf: [256]u8 = undefined;
     var stdout_file = std.fs.File.stdout();
     var stdout = stdout_file.writer(&stdout_buf);
+    var last_len: usize = 0;
+    var last_ms: i64 = 0;
+    const started_ms = std.time.milliTimestamp();
 
     if (total_size > 0) {
         // Content length is known: read exactly that many bytes. Reading past the
@@ -299,9 +300,7 @@ fn downloadStreaming(allocator: std.mem.Allocator, client: *std.http.Client, url
             downloaded += n;
 
             if (options.show_progress) {
-                const percent = downloaded * 100 / total_size;
-                try stdout.interface.print("\rDownloading: {d}% ({d}/{d} bytes)", .{ percent, downloaded, total_size });
-                try stdout.interface.flush();
+                renderBar(&stdout.interface, downloaded, total_size, &last_len, &last_ms, started_ms);
             }
         }
     } else {
@@ -315,7 +314,7 @@ fn downloadStreaming(allocator: std.mem.Allocator, client: *std.http.Client, url
             downloaded += n;
 
             if (options.show_progress) {
-                try stdout.interface.print("\rDownloading: {d} bytes", .{downloaded});
+                try stdout.interface.print("\rDownloading: {d} bytes   ", .{downloaded});
                 try stdout.interface.flush();
             }
         }
@@ -412,61 +411,34 @@ fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info
     // into the contexts/clients/file that their defers release.
 
     if (options.show_progress) {
-        // Reporter loop. Suppressed when several binaries download at once:
-        // the cursor-up redraws of different transfers would overwrite each
-        // other and leave a garbled terminal behind.
-        var stdout_buf: [1024]u8 = undefined;
+        // One aggregate bar. Suppressed when several binaries download at once
+        // so concurrent redraws cannot overwrite each other.
+        var stdout_buf: [256]u8 = undefined;
         var stdout_file = std.fs.File.stdout();
         var stdout = stdout_file.writer(&stdout_buf);
-
-        // Enable VT100 on Windows if possible
-        if (@import("builtin").os.tag == .windows) {
-            const windows = std.os.windows;
-            const handle = windows.GetStdHandle(windows.STD_OUTPUT_HANDLE) catch null;
-            if (handle) |h| {
-                var mode: windows.DWORD = undefined;
-                if (windows.kernel32.GetConsoleMode(h, &mode) != 0) {
-                    _ = windows.kernel32.SetConsoleMode(h, mode | 0x0004); // ENABLE_VIRTUAL_TERMINAL_PROCESSING
-                }
-            }
-        }
+        var last_len: usize = 0;
+        var last_ms: i64 = 0;
+        const started_ms = std.time.milliTimestamp();
 
         while (true) {
             if (watch.stalled()) break;
-            var all_done = true;
+            var failed_any = false;
             for (failed_values) |fv| {
                 if (fv.load(.monotonic)) {
-                    // A failed chunk never reaches its progress target; without
-                    // this the reporter would spin forever while the caller
-                    // waits for the join. Rejoin now and let the retry wrapper
-                    // decide whether to try again.
-                    all_done = false;
+                    failed_any = true;
                     break;
                 }
             }
-            if (!all_done) break;
+            if (failed_any) break;
+            var done: u128 = 0;
             for (0..options.threads) |i| {
-                const percent: u32 = progress_values[i].load(.monotonic);
-                const target = targets[i];
-                const done_bytes: u64 = @intCast(@as(u128, target) * percent / 100);
-
-                // Simplified progress bar [####....]
-                const bar_width = 20;
-                const filled = (percent * bar_width) / 100;
-                var bar: [bar_width]u8 = undefined;
-                for (0..bar_width) |j| {
-                    bar[j] = if (j < filled) '#' else '.';
-                }
-
-                const bar_slice: []const u8 = &bar;
-                try stdout.interface.print("Thread {d:2}: [{s}] {d:3}% ({d}/{d})\n", .{ i, bar_slice, percent, done_bytes, target });
-                if (percent < 100) all_done = false;
+                done += @as(u128, targets[i]) * progress_values[i].load(.monotonic) / 100;
             }
 
-            if (all_done) break;
-            try stdout.interface.flush();
+            const done_bytes: u64 = @intCast(@min(done, info.size));
+            renderBar(&stdout.interface, done_bytes, info.size, &last_len, &last_ms, started_ms);
+            if (done_bytes >= info.size) break;
             std.Thread.sleep(100 * std.time.ns_per_ms);
-            try stdout.interface.print("\x1b[{d}A", .{options.threads});
         }
     }
 
@@ -507,6 +479,48 @@ fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info
         try stdout.interface.writeAll("\nDownload complete.\n");
         try stdout.interface.flush();
     }
+}
+
+const bar_width = 24;
+
+/// Single-line MiB progress bar with `\r` redraw. Writes are best-effort: a
+/// closed stdout must not abort a download.
+fn renderBar(w: *std.Io.Writer, done: u64, total: u64, last_len: *usize, last_ms: *i64, started_ms: i64) void {
+    const now = std.time.milliTimestamp();
+    if (done < total and now - last_ms.* < 100) return;
+    last_ms.* = now;
+
+    const pct: u64 = if (total > 0) @intCast(@min(100, @as(u128, done) * 100 / total)) else 0;
+    const filled: usize = @intCast(pct * bar_width / 100);
+    var bar: [bar_width]u8 = undefined;
+    @memset(bar[0..filled], '#');
+    @memset(bar[filled..], '-');
+
+    var d_buf: [32]u8 = undefined;
+    var t_buf: [32]u8 = undefined;
+    var s_buf: [32]u8 = undefined;
+    var extra_buf: [64]u8 = undefined;
+    const extra: []const u8 = if (total > 0 and done > 0 and done < total) blk: {
+        const elapsed: u64 = @intCast(@max(1, now - started_ms));
+        const bps: u64 = @intCast(@min(std.math.maxInt(u64), @as(u128, done) * 1000 / elapsed));
+        const eta_s: u64 = @intCast(@min(std.math.maxInt(u64), @as(u128, total - done) * elapsed / done / 1000));
+        break :blk std.fmt.bufPrint(&extra_buf, " {s}/s ETA {d}s", .{ mib(bps, &s_buf), eta_s }) catch "";
+    } else "";
+    var line: [200]u8 = undefined;
+    const text = std.fmt.bufPrint(&line, "\r{s} / {s} [{s}] {d:>3}%{s}  ", .{
+        mib(done, &d_buf), mib(total, &t_buf), bar[0..], pct, extra,
+    }) catch return;
+    const visible = text[1..];
+    w.writeAll(text) catch return;
+    var pad = last_len.* -| visible.len;
+    while (pad > 0) : (pad -= 1) w.writeAll(" ") catch return;
+    w.flush() catch return;
+    last_len.* = visible.len;
+}
+
+fn mib(n: u64, buf: *[32]u8) []const u8 {
+    const mib_unit: u64 = 1024 * 1024;
+    return std.fmt.bufPrint(buf, "{d}.{d} MiB", .{ n / mib_unit, (n % mib_unit) * 10 / mib_unit }) catch "?";
 }
 
 fn downloadChunk(ctx: *Context) void {
@@ -625,6 +639,21 @@ fn downloadChunk(ctx: *Context) void {
 // The watchdog must flag a transfer that stops receiving data. This is the
 // portable half of the guarantee: detection always works, so `bin` reports the
 // stall instead of silently blocking.
+test "download: progress bar renders bytes and clears a longer previous line" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var last_len: usize = 0;
+    var last_ms: i64 = 0;
+    const started_ms = std.time.milliTimestamp() - 1000;
+    renderBar(&out.writer, 3 * 1024 * 1024, 4 * 1024 * 1024, &last_len, &last_ms, started_ms);
+    renderBar(&out.writer, 4 * 1024 * 1024, 4 * 1024 * 1024, &last_len, &last_ms, started_ms);
+    const s = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, s, "3.0 MiB / 4.0 MiB") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "MiB/s ETA") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "100%") != null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, s, "\r"));
+}
+
 test "watch: untracking a finished request leaves nothing to interrupt" {
     var watch: timeout.Watch = .{};
     watch.begin("untrack test");

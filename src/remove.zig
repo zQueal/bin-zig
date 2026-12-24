@@ -18,8 +18,10 @@ pub fn remove(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
         const ebp = try config.expandEnv(allocator, bp, env);
         defer allocator.free(ebp);
 
-        if (conf.bins.contains(ebp)) {
-            try to_remove.append(allocator, try allocator.dupe(u8, ebp));
+        // The config is keyed by the unexpanded path; keep env vars intact
+        // (upstream #331).
+        if (conf.bins.contains(bp)) {
+            try to_remove.append(allocator, try allocator.dupe(u8, bp));
             std.fs.cwd().deleteFile(ebp) catch |err| switch (err) {
                 error.FileNotFound => {},
                 else => {

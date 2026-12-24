@@ -5,11 +5,6 @@ const std = @import("std");
 // question-and-answer exchange is serialized here.
 var interaction_mutex: std.Thread.Mutex = .{};
 
-fn stdoutWriter() std.fs.File.Writer {
-    var buf: [1]u8 = undefined;
-    return std.fs.File.stdout().writer(&buf);
-}
-
 /// Reads one line from stdin, trimming trailing whitespace. Returns null on EOF.
 /// The reader is shared: a fresh reader per prompt would discard lines it had
 /// already buffered from a piped/pasted multi-line answer.

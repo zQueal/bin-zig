@@ -56,7 +56,7 @@ the irreversible step.
 
 ```sh
 zig version                                   # must be 0.15.2
-zig build test --summary all                  # full test suite (currently 110 tests)
+zig build test --summary all                  # full test suite (currently 96 tests)
 zig build -Doptimize=ReleaseSafe              # native Windows release build
 zig build -Dtarget=x86-windows-gnu -Doptimize=ReleaseSafe
 zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe
@@ -102,16 +102,16 @@ Notes:
 | `pkg/providers/goinstall.go` | `src/goinstall.zig` |
 | `pkg/providers/docker.go` | `src/docker.zig` |
 | `pkg/providers/providers.go`, `httprelease.go` | `src/providers.zig` |
-| `pkg/strings` helpers | `src/utils.zig`, `src/semver.zig`, `src/checksum.zig` |
+| `pkg/strings` helpers | `src/utils.zig`, `src/semver.zig` |
 | *(Zig extensions)* | `src/clean.zig`, `src/info.zig`, `src/version.zig` |
 
-Supporting files: `src/root.zig` re-exports the library API, `src/list.zig`
-renders the table, `src/version.zig` is the single source for `-v`, and
+Supporting files: `src/list.zig` renders the table, `src/version.zig` is the
+single source for `-v`, and
 `src/tests/` holds cross-module tests.
 
 ## Syncing upstream
 
-**Last synced upstream tag: `v0.30.0`** (ported in release `v1.0.4`). Update
+**Last synced upstream tag: `v0.30.1`** (ported in release `v1.1.0`). Update
 this line every time a sync completes.
 
 One-time setup:

@@ -168,3 +168,11 @@ test "providers: semver comparison drives update checks" {
     const d = semver.parse("v2.0.0").?;
     try std.testing.expect(semver.compare(d, c) == .gt); // release > prerelease
 }
+
+test "providers: -p forgejo selects the Forgejo provider id" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const provider = try providers.Provider.new(arena.allocator(),
+        "https://git.example.com/owner/repo", "forgejo");
+    try std.testing.expectEqualStrings("forgejo", provider.getID());
+}

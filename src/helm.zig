@@ -93,10 +93,6 @@ pub const Helm = struct {
     }
 };
 
-fn normalizeHelmVersion(version: []const u8) []const u8 {
-    if (version.len == 0 or version[0] == 'v') return version;
-    return version; // caller prepends nothing; versions on get.helm.sh already carry "v"
-}
 fn parseHelmTag(allocator: std.mem.Allocator, uri: std.Uri) ![]const u8 {
     var path = providers.Provider.pathString(uri);
     while (path.len > 0 and path[0] == '/') path = path[1..];

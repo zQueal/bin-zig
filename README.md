@@ -27,8 +27,8 @@ zig build -Dtarget=x86-linux-musl -Doptimize=ReleaseSafe
 zig build -Dtarget=aarch64-linux-android -Doptimize=ReleaseSafe
 ```
 
-`zig build test` runs the 110-test suite (config, providers, goinstall,
-checksum, cli, assets, download, http_util, github, install, update).
+`zig build test` runs the 96-test suite (config, providers, goinstall,
+assets, download, http_util, github, install, update).
 
 On Windows you can also use `just install-zig` to fetch Zig 0.15.2 and
 `just build`.
@@ -254,8 +254,9 @@ installed and logged in, its token is used
 ## Versioning
 
 Releases are tagged `vX.Y.Z`, starting at **v1.0.0** — the port matches the
-reference's feature set (marcosnils/bin v0.30.0, including the v0.29.4 install
-and update fixes #312 and #313 and the v0.30.0 gh CLI token change #321) and
+reference's feature set (marcosnils/bin v0.30.1, including the v0.29.4 install
+and update fixes #312 and #313, the v0.30.0 gh CLI token change #321,
+the Forgejo provider #325 and env-var config paths #331) and
 the fixes listed above, so it is no longer a moving `dev` build.
 `bin -v/--version` prints the version from `src/version.zig`; bump that and
 `.version` in `build.zig.zon` together.

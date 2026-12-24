@@ -103,12 +103,5 @@ fn fileHashHex(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
     hash.update(data);
     var digest: [32]u8 = undefined;
     hash.final(&digest);
-
-    const hex = try allocator.alloc(u8, 64);
-    const hex_chars = "0123456789abcdef";
-    for (digest, 0..) |b, i| {
-        hex[i * 2] = hex_chars[b >> 4];
-        hex[i * 2 + 1] = hex_chars[b & 0x0f];
-    }
-    return hex;
+    return try allocator.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
 }

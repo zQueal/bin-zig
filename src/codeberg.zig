@@ -1,4 +1,4 @@
-//! Codeberg (Gitea/Forgejo) provider mirroring pkg/providers/codeberg.go.
+//! Codeberg / Forgejo (Gitea API) provider mirroring pkg/providers/forgejo.go.
 //! Self-hosted instances are supported via the URL hostname.
 
 const std = @import("std");
@@ -7,6 +7,7 @@ const http_util = @import("http_util.zig");
 const providers = @import("providers.zig");
 
 pub const Codeberg = struct {
+    id: []const u8 = "codeberg",
     owner: []const u8,
     repo: []const u8,
     tag: []const u8,
@@ -14,7 +15,6 @@ pub const Codeberg = struct {
     api_base: []const u8,
 
     pub fn init(allocator: std.mem.Allocator, uri: std.Uri, provider_name: []const u8) !Codeberg {
-        _ = provider_name;
         var segments = std.ArrayList([]const u8).empty;
         defer segments.deinit(allocator);
         var it = std.mem.splitScalar(u8, providers.Provider.pathString(uri), '/');
@@ -50,10 +50,11 @@ pub const Codeberg = struct {
         }
 
         const hostname = providers.Provider.hostString(uri) orelse return error.InvalidURL;
-        const token = std.process.getEnvVarOwned(allocator, "CODEBERG_TOKEN") catch "";
+        const token = forgejoToken(allocator, hostname) catch "";
         const api_base = try std.fmt.allocPrint(allocator, "https://{s}/api/v1", .{hostname});
 
         return .{
+            .id = if (std.mem.eql(u8, provider_name, "forgejo")) "forgejo" else "codeberg",
             .owner = try allocator.dupe(u8, segments.items[0]),
             .repo = try allocator.dupe(u8, repo),
             .tag = tag,
@@ -62,8 +63,8 @@ pub const Codeberg = struct {
         };
     }
 
-    pub fn getID() []const u8 {
-        return "codeberg";
+    pub fn getID(self: *const Codeberg) []const u8 {
+        return self.id;
     }
 
     fn authHeaders(self: *const Codeberg, allocator: std.mem.Allocator) []const std.http.Header {
@@ -180,3 +181,22 @@ pub const Codeberg = struct {
         return .{ .version = try allocator.dupe(u8, version), .url = try allocator.dupe(u8, html_url) };
     }
 };
+
+/// Host-scoped Forgejo token, falling back to CODEBERG_TOKEN on Codeberg hosts
+/// (upstream #325). Never sends one instance's token to another.
+fn forgejoToken(allocator: std.mem.Allocator, host: []const u8) ![]const u8 {
+    var env_name = std.ArrayList(u8).empty;
+    defer env_name.deinit(allocator);
+    try env_name.appendSlice(allocator, "FORGEJO_TOKEN_");
+    for (host) |c| {
+        const clean = if (std.ascii.isAlphanumeric(c)) std.ascii.toUpper(c) else '_';
+        try env_name.append(allocator, clean);
+    }
+    if (std.process.getEnvVarOwned(allocator, env_name.items)) |t| {
+        if (t.len > 0) return t;
+    } else |_| {}
+    if (std.mem.indexOf(u8, host, "codeberg") != null) {
+        return std.process.getEnvVarOwned(allocator, "CODEBERG_TOKEN") catch "";
+    }
+    return "";
+}

@@ -34,15 +34,17 @@ pub fn install(allocator: std.mem.Allocator, conf: *config.Config, env: std.proc
     // checkFinalPath: if the target is a directory, join with the sanitized
     // file name; otherwise use it as the file path.
     var final_path = resolved_path;
-    if (isDir(final_path)) {
+    const expanded_target = try config.expandEnv(allocator, resolved_path, env);
+    if (isDir(expanded_target)) {
         const file_name = try assets.sanitizeName(allocator, p_result.name, p_result.version);
         final_path = try std.fs.path.join(allocator, &[_][]const u8{ final_path, file_name });
     }
 
     const hash = try saveToDisk(allocator, env, p_result.name, p_result.version, p_result.data, final_path, opts.force, null);
 
-    // Convert to absolute path before storing in config.
-    const abs_path = try std.fs.path.resolve(allocator, &[_][]const u8{final_path});
+    // Store an absolute path, but keep environment variables when they expand
+    // to one so the config stays portable (upstream #331).
+    const abs_path = try configPath(allocator, env, final_path);
 
     try config.upsertBinary(conf, .{
         .path = abs_path,
@@ -62,6 +64,13 @@ fn isDir(path: []const u8) bool {
     var d = std.fs.cwd().openDir(path, .{}) catch return false;
     d.close();
     return true;
+}
+
+fn configPath(allocator: std.mem.Allocator, env: std.process.EnvMap, path: []const u8) ![]const u8 {
+    const expanded = try config.expandEnv(allocator, path, env);
+    defer allocator.free(expanded);
+    if (std.fs.path.isAbsolute(expanded)) return try allocator.dupe(u8, path);
+    return try std.fs.path.resolve(allocator, &[_][]const u8{expanded});
 }
 
 /// saveToDisk writes the data atomically via ".new"/".old" siblings and
@@ -297,14 +306,7 @@ fn checksumHex(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
     hash.update(data);
     var digest: [32]u8 = undefined;
     hash.final(&digest);
-
-    const hex = try allocator.alloc(u8, 64);
-    const hex_chars = "0123456789abcdef";
-    for (digest, 0..) |b, i| {
-        hex[i * 2] = hex_chars[b >> 4];
-        hex[i * 2 + 1] = hex_chars[b & 0x0f];
-    }
-    return hex;
+    return try allocator.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
 }
 
 // ---------------------------------------------------------------------------
@@ -398,6 +400,22 @@ test "saveToDisk: reclaims the plain .old sibling when it can be deleted" {
     // behind.
     try std.testing.expect(!fileExists(plain));
     try std.testing.expect(!fileExists(stepped));
+}
+
+test "configPath keeps an env variable when it expands to an absolute path" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir);
+
+    var env = std.process.EnvMap.init(allocator);
+    defer env.deinit();
+    try env.put("BIN_TEST_DIR", dir);
+
+    const got = try configPath(allocator, env, "$BIN_TEST_DIR/tool");
+    defer allocator.free(got);
+    try std.testing.expectEqualStrings("$BIN_TEST_DIR/tool", got);
 }
 
 test "finishUpdate rejects malformed hidden-command arguments" {

@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const assets = @import("assets.zig");
+const http_util = @import("http_util.zig");
 pub const github = @import("github.zig");
 pub const gitlab = @import("gitlab.zig");
 pub const codeberg = @import("codeberg.zig");
@@ -117,11 +118,18 @@ pub const Provider = struct {
         if (std.mem.indexOf(u8, host, "codeberg") != null or std.mem.eql(u8, provider_name, "codeberg")) {
             return .{ .id = "codeberg", .inner = .{ .codeberg = try codeberg.Codeberg.init(allocator, uri, provider_name) } };
         }
+        if (std.mem.eql(u8, provider_name, "forgejo")) {
+            return .{ .id = "forgejo", .inner = .{ .codeberg = try codeberg.Codeberg.init(allocator, uri, provider_name) } };
+        }
         if (std.mem.indexOf(u8, host, "get.helm.sh") != null or std.mem.eql(u8, provider_name, "helm")) {
             return .{ .id = "helm", .inner = .{ .helm = try helm.Helm.init(allocator, uri) } };
         }
         if (std.mem.indexOf(u8, host, "releases.hashicorp.com") != null or std.mem.eql(u8, provider_name, "hashicorp")) {
             return .{ .id = "hashicorp", .inner = .{ .hashicorp = try hashicorp.HashiCorp.init(allocator, uri) } };
+        }
+
+        if (provider_name.len == 0 and isForgejo(allocator, host)) {
+            return .{ .id = "forgejo", .inner = .{ .codeberg = try codeberg.Codeberg.init(allocator, uri, "forgejo") } };
         }
 
         std.log.debug("Can't find provider for url {s}", .{full_url});
@@ -131,6 +139,17 @@ pub const Provider = struct {
     pub fn getID(self: *const Provider) []const u8 {
         return self.id;
     }
+
+/// Detects a Forgejo instance by its version endpoint (upstream #325).
+fn isForgejo(allocator: std.mem.Allocator, host: []const u8) bool {
+    if (@import("builtin").is_test) return false; // keep tests hermetic
+    const url = std.fmt.allocPrint(allocator, "https://{s}/api/forgejo/v1/version", .{host}) catch return false;
+    var client = http_util.initClientWithCerts(std.heap.smp_allocator);
+    const value = http_util.getJson(allocator, &client, url, &.{}) catch return false;
+    if (value != .object) return false;
+    const version = value.object.get("version") orelse return false;
+    return version == .string and version.string.len > 0;
+}
 
     /// Mirrors providers.BinaryPathSetter: providers that need the path of the
     /// binary already installed on disk, e.g. goinstall reads the module from

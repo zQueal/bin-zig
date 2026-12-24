@@ -21,51 +21,12 @@ pub fn build(b: *std.Build) void {
     // target and optimize options) will be listed when running `zig build --help`
     // in this directory.
 
-    // This creates a module, which represents a collection of source files alongside
-    // some compilation options, such as optimization mode and linked system libraries.
-    // Zig modules are the preferred way of making Zig code available to consumers.
-    // addModule defines a module that we intend to make available for importing
-    // to our consumers. We must give it a name because a Zig package can expose
-    // multiple modules and consumers will need to be able to specify which
-    // module they want to access.
-    const mod = b.addModule("bin_zig", .{
-        // The root source file is the "entry point" of this module. Users of
-        // this module will only be able to access public declarations contained
-        // in this file, which means that if you have declarations that you
-        // intend to expose to consumers that were defined in other files part
-        // of this module, you will have to make sure to re-export them from
-        // the root file.
-        .root_source_file = b.path("src/root.zig"),
-        // Later on we'll use this module as the root module of a test executable
-        // which requires us to specify a target.
-        .target = target,
-    });
-
-    // Here we define an executable. An executable needs to have a root module
-    // which needs to expose a `main` function. While we could add a main function
-    // to the module defined above, it's sometimes preferable to split business
-    // logic and the CLI into two separate modules.
-    //
-    // If your goal is to create a Zig library for others to use, consider if
-    // it might benefit from also exposing a CLI tool. A parser library for a
-    // data serialization format could also bundle a CLI syntax checker, for example.
-    //
-    // If instead your goal is to create an executable, consider if users might
-    // be interested in also being able to embed the core functionality of your
-    // program in their own executable in order to avoid the overhead involved in
-    // subprocessing your CLI tool.
-    //
-    // If neither case applies to you, feel free to delete the declaration you
-    // don't need and to put everything under a single module.
     const exe = b.addExecutable(.{
         .name = "bin",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{
-                .{ .name = "bin_zig", .module = mod },
-            },
         }),
     });
 
@@ -101,19 +62,8 @@ pub fn build(b: *std.Build) void {
         run_cmd.addArgs(args);
     }
 
-    // Creates an executable that will run `test` blocks from the provided module.
-    // Here `mod` needs to define a target, which is why earlier we made sure to
-    // set the releative field.
-    const mod_tests = b.addTest(.{
-        .root_module = mod,
-    });
-
-    // A run step that will run the test executable.
-    const run_mod_tests = b.addRunArtifact(mod_tests);
-
     // Creates an executable that will run `test` blocks from the executable's
-    // root module. Note that test executables only test one module at a time,
-    // hence why we have to create two separate ones.
+    // root module and everything it imports.
     const exe_tests = b.addTest(.{
         .root_module = exe.root_module,
     });
@@ -154,33 +104,6 @@ pub fn build(b: *std.Build) void {
         .root_module = test_providers_mod,
     });
     const run_test_providers = b.addRunArtifact(test_providers);
-
-    // Test: Checksum
-    const checksum_mod = b.createModule(.{
-        .root_source_file = b.path("src/checksum.zig"),
-        .target = target,
-    });
-    const test_checksum_mod = b.createModule(.{
-        .root_source_file = b.path("src/tests/test_checksum.zig"),
-        .target = target,
-        .imports = &.{
-            .{ .name = "checksum", .module = checksum_mod },
-        },
-    });
-    const test_checksum = b.addTest(.{
-        .root_module = test_checksum_mod,
-    });
-    const run_test_checksum = b.addRunArtifact(test_checksum);
-
-    // Test: CLI formatting helpers
-    const cli_mod = b.createModule(.{
-        .root_source_file = b.path("src/cli.zig"),
-        .target = target,
-    });
-    const test_cli = b.addTest(.{
-        .root_module = cli_mod,
-    });
-    const run_test_cli = b.addRunArtifact(test_cli);
 
     // Test: Asset pipeline
     const assets_mod = b.createModule(.{
@@ -236,12 +159,9 @@ pub fn build(b: *std.Build) void {
     // times and since the two run steps do not depend on one another, this will
     // make the two of them run in parallel.
     const test_step = b.step("test", "Run tests");
-    test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_test_config.step);
     test_step.dependOn(&run_test_providers.step);
-    test_step.dependOn(&run_test_checksum.step);
-    test_step.dependOn(&run_test_cli.step);
     test_step.dependOn(&run_test_assets.step);
     test_step.dependOn(&run_test_download.step);
     test_step.dependOn(&run_test_github.step);

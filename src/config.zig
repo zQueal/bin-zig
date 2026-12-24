@@ -1,6 +1,5 @@
 const std = @import("std");
 const options_mod = @import("options.zig");
-const utils = @import("utils.zig");
 
 /// Mirrors the config.Binary struct of the reference Go implementation.
 /// JSON field names match exactly so both tools can share a config file.
