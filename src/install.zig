@@ -191,17 +191,18 @@ fn scheduleFinish(allocator: std.mem.Allocator, env: std.process.EnvMap, epath: 
 }
 
 /// Helper entry point, invoked as `<updater>.exe --_finish-update <target>
-/// <new> <old> <helper> <config> <sidecar>`. Waiting is done by retrying the
-/// rename: the moment the owner process exits, the running image can be moved
-/// aside. Only then is the staged config applied.
+/// <new> <old> <helper> [<config> <sidecar>]`. The 4-argument form is kept for
+/// older parents that already wrote config.json themselves; the new form waits
+/// for the config sidecar too. Waiting is done by retrying the rename: the
+/// moment the owner process exits, the running image can be moved aside.
 pub fn finishUpdate(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    if (args.len != 6) return error.InvalidArgument;
+    if (args.len != 4 and args.len != 6) return error.InvalidArgument;
     const epath = args[0];
     const new_path = args[1];
     const old_path = args[2];
     const helper = args[3];
-    const config_path = args[4];
-    const sidecar = args[5];
+    const config_path = if (args.len == 6) args[4] else "";
+    const sidecar = if (args.len == 6) args[5] else "";
 
     // The hidden command moves and deletes files: keep every operated path in
     // the target's directory and under the expected sibling names.
@@ -418,9 +419,11 @@ test "configPath keeps an env variable when it expands to an absolute path" {
     try std.testing.expectEqualStrings("$BIN_TEST_DIR/tool", got);
 }
 
-test "finishUpdate rejects malformed hidden-command arguments" {
+test "finishUpdate accepts legacy four-argument updates" {
     try std.testing.expectError(error.InvalidArgument, finishUpdate(std.testing.allocator, &.{}));
     try std.testing.expectError(error.InvalidArgument, finishUpdate(std.testing.allocator, &.{ "a", "b" }));
+    // Legacy form must not be rejected on arity; invalid paths still fail.
+    try std.testing.expectError(error.InvalidArgument, finishUpdate(std.testing.allocator, &.{ "a", "b", "c", "d" }));
 }
 
 test "updateSidecarPath is one path for the whole batch" {
