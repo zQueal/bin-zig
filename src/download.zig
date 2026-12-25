@@ -115,10 +115,27 @@ fn downloadOnce(allocator: std.mem.Allocator, client: *std.http.Client, url: []c
     };
     defer file.close();
 
-    if (info.supports_ranges and info.size >= options.min_parallel_size and options.threads > 1) {
+    // GitHub's release CDN throttles large bursts from one IP. Admit at most two
+    // chunked downloads (8 chunk connections) process-wide; others use a single
+    // stream. Non-blocking, so an abandoned attempt can never deadlock later ones.
+    const chunked = info.supports_ranges and info.size >= options.min_parallel_size and
+        options.threads > 1 and acquireChunkSlots();
+    if (chunked) {
+        defer _ = active_chunks.fetchSub(1, .monotonic);
         try downloadParallel(allocator, client, info, file, watch, options);
     } else {
         try downloadStreaming(allocator, client, info.final_url, file, watch, options);
+    }
+}
+
+const max_chunked_downloads: u32 = 2;
+var active_chunks: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+
+fn acquireChunkSlots() bool {
+    while (true) {
+        const cur = active_chunks.load(.monotonic);
+        if (cur >= max_chunked_downloads) return false;
+        if (active_chunks.cmpxchgWeak(cur, cur + 1, .monotonic, .monotonic) == null) return true;
     }
 }
 

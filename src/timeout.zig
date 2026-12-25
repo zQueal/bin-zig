@@ -364,14 +364,17 @@ pub const Retrier = struct {
         self.attempt += 1;
         const shift: u6 = @intCast(@min(self.attempt - 1, 3));
         const delay_ms: u64 = @min(500 * (@as(u64, 1) << shift), 5_000);
+        // Jitter keeps parallel workers from retrying in lockstep.
+        const jitter: u64 = std.crypto.random.int(u64) % (delay_ms / 2 + 1);
+        const wait_ms = delay_ms + jitter;
         std.log.warn("{s} failed ({s}); retrying in {d}ms (attempt {d}/{d})", .{
             self.label,
             errorLabel(err),
-            delay_ms,
+            wait_ms,
             self.attempt + 1,
             max_retries + 1,
         });
-        std.Thread.sleep(delay_ms * std.time.ns_per_ms);
+        std.Thread.sleep(wait_ms * std.time.ns_per_ms);
         return true;
     }
 };
