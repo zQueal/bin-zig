@@ -388,7 +388,16 @@ pub fn getDefaultPath(allocator: std.mem.Allocator, env: std.process.EnvMap) ![]
                 }
             }
         }
-        return error.NoWritablePath;
+        std.log.info("Could not find a PATH directory automatically, falling back to manual selection", .{});
+        while (true) {
+            const chosen = try options_mod.selectCustom("Please specify a download directory: ", &.{});
+            defer allocator.free(chosen);
+            if (checkDirExistsAndWritable(chosen)) |_| {
+                return try allocator.dupe(u8, chosen);
+            } else |_| {
+                std.log.err("{s} is not a writable directory", .{chosen});
+            }
+        }
     }
 
     return options_mod.selectCustom("Pick a default download dir: ", opts.items);

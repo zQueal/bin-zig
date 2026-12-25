@@ -223,7 +223,11 @@ pub const Filter = struct {
         try keys.append(allocator, .{ .key = repo_name, .score = 1 });
         for (utils.getGoOS()) |os| try keys.append(allocator, .{ .key = os, .score = 10 });
         for (utils.getGoArch()) |arch| try keys.append(allocator, .{ .key = arch, .score = 5 });
-        for (utils.getGoOsSpecificExtensions()) |ext| try keys.append(allocator, .{ .key = ext, .score = 15 });
+        // scoreAsset matches against a lowercased name, so keys must be lower.
+        for (utils.getGoOsSpecificExtensions()) |ext| {
+            const key = if (std.ascii.eqlIgnoreCase(ext, "AppImage")) "appimage" else ext;
+            try keys.append(allocator, .{ .key = key, .score = 15 });
+        }
 
         var matches = std.ArrayList(FilteredAsset).empty;
         defer matches.deinit(allocator);
@@ -394,6 +398,7 @@ pub const Filter = struct {
         const result = try std.process.Child.run(.{
             .allocator = allocator,
             .argv = &[_][]const u8{ "bzip2", "-dc", in_path },
+            .max_output_bytes = max_processed_bytes,
         });
         defer allocator.free(result.stdout);
         defer allocator.free(result.stderr);
@@ -923,7 +928,7 @@ pub fn checkExecutable(name: []const u8, data: []const u8) !void {
         if (std.mem.eql(u8, ext, ".jar") and std.mem.eql(u8, magic, "PK\x03\x04")) return;
     }
 
-    std.log.debug("{s} is not an executable file", .{name});
+    std.log.warn("{s} is not an executable file", .{name});
     return error.NotExecutable;
 }
 

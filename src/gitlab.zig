@@ -51,20 +51,15 @@ pub const GitLab = struct {
             }
         }
 
-        const host = providers.Provider.hostString(uri) orelse return error.InvalidURL;
-        const hostname = host;
+        var host_buf: [std.Uri.host_name_max]u8 = undefined;
+        const hostname = try uri.getHost(&host_buf);
 
-        var token = std.process.getEnvVarOwned(allocator, "GITLAB_TOKEN") catch "";
-        if (token.len == 0) {
-            const hostname_specific_name = try std.fmt.allocPrint(allocator, "GITLAB_TOKEN_{s}", .{hostname});
-            defer allocator.free(hostname_specific_name);
-            var cleaned = std.ArrayList(u8).empty;
-            defer cleaned.deinit(allocator);
-            for (hostname_specific_name) |c| {
-                if (c == '.') try cleaned.append(allocator, '_') else try cleaned.append(allocator, c);
-            }
-            token = std.process.getEnvVarOwned(allocator, cleaned.items) catch "";
-        }
+        var host_name = std.ArrayList(u8).empty;
+        defer host_name.deinit(allocator);
+        try host_name.appendSlice(allocator, "GITLAB_TOKEN_");
+        for (hostname) |c| try host_name.append(allocator, if (c == '.' or c == '-') '_' else c);
+        var token = std.process.getEnvVarOwned(allocator, host_name.items) catch "";
+        if (token.len == 0) token = std.process.getEnvVarOwned(allocator, "GITLAB_TOKEN") catch "";
 
         const api_base = try std.fmt.allocPrint(allocator, "https://{s}/api/v4", .{hostname});
 

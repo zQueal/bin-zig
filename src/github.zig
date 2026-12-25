@@ -255,13 +255,17 @@ pub const GitHub = struct {
         return headers;
     }
 
-    /// Extra headers for asset downloads.
-    /// The token is only for api.github.com; signed asset URLs must not receive
-    /// it (Zig's client does not strip extra_headers on cross-domain redirects).
+    /// Extra headers for asset downloads. download.zig moves Authorization into
+    /// the client's privileged header so redirects strip it automatically.
     pub fn downloadHeaders(self: *const GitHub, allocator: std.mem.Allocator) []const std.http.Header {
-        _ = self;
-        _ = allocator;
-        return &.{.{ .name = "Accept", .value = "application/octet-stream" }};
+        if (self.token.len == 0) {
+            return &.{.{ .name = "Accept", .value = "application/octet-stream" }};
+        }
+        const headers = allocator.alloc(std.http.Header, 2) catch return &.{};
+        headers[0] = .{ .name = "Accept", .value = "application/octet-stream" };
+        const auth = std.fmt.allocPrint(allocator, "token {s}", .{self.token}) catch return &.{};
+        headers[1] = .{ .name = "Authorization", .value = auth };
+        return headers;
     }
 };
 

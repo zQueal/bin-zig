@@ -95,7 +95,7 @@ pub fn ensure(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
 }
 
 fn fileHashHex(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
-    const file = try std.fs.openFileAbsolute(path, .{});
+    const file = try std.fs.cwd().openFile(path, .{});
     defer file.close();
     const size = (try file.stat()).size;
     const data = try allocator.alloc(u8, std.math.cast(usize, size) orelse return error.FileTooBig);

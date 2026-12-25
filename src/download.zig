@@ -120,9 +120,10 @@ fn downloadOnce(allocator: std.mem.Allocator, client: *std.http.Client, url: []c
     // stream. Non-blocking, so an abandoned attempt can never deadlock later ones.
     const chunked = info.supports_ranges and info.size >= options.min_parallel_size and
         options.threads > 1 and acquireChunkSlots();
+    var slot_held = chunked;
+    defer if (slot_held) releaseChunkSlot();
     if (chunked) {
-        defer _ = active_chunks.fetchSub(1, .monotonic);
-        try downloadParallel(allocator, client, info, file, watch, options);
+        try downloadParallel(allocator, client, info, file, watch, options, &slot_held);
     } else {
         try downloadStreaming(allocator, client, info.final_url, file, watch, options);
     }
@@ -136,6 +137,14 @@ fn acquireChunkSlots() bool {
         const cur = active_chunks.load(.monotonic);
         if (cur >= max_chunked_downloads) return false;
         if (active_chunks.cmpxchgWeak(cur, cur + 1, .monotonic, .monotonic) == null) return true;
+    }
+}
+
+fn releaseChunkSlot() void {
+    while (true) {
+        const cur = active_chunks.load(.monotonic);
+        if (cur == 0) return;
+        if (active_chunks.cmpxchgWeak(cur, cur - 1, .monotonic, .monotonic) == null) return;
     }
 }
 
@@ -208,13 +217,16 @@ fn fetchDownloadInfo(allocator: std.mem.Allocator, client: *std.http.Client, url
     defer allocator.free(probe_headers);
     @memcpy(probe_headers[0..extra_headers.len], extra_headers);
     probe_headers[extra_headers.len] = .{ .name = "Range", .value = range };
+    const rh = try http_util.splitAuth(allocator, probe_headers);
+    defer allocator.free(rh.extra);
     var req = req_client.request(.GET, uri, .{
         .redirect_behavior = @enumFromInt(5),
-        .extra_headers = probe_headers,
+        .extra_headers = rh.extra,
         .headers = .{
             .user_agent = .{ .override = "bin-zig-cli" },
             .connection = .{ .override = "close" },
             .accept_encoding = .{ .override = "identity" },
+            .authorization = if (rh.authorization) |a| .{ .override = a } else .default,
         },
     }) catch |err| {
         std.log.err("Failed to create HTTP request for '{s}': {}", .{ url, err });
@@ -270,13 +282,16 @@ fn fetchDownloadInfo(allocator: std.mem.Allocator, client: *std.http.Client, url
 fn downloadStreaming(allocator: std.mem.Allocator, client: *std.http.Client, url: []const u8, file: std.fs.File, watch: *timeout.Watch, options: DownloadOptions) !void {
     const req_client = http_util.clientFor(allocator, client, url);
     const uri = try std.Uri.parse(url);
+    const rh = try http_util.splitAuth(allocator, options.extra_headers);
+    defer allocator.free(rh.extra);
     var req = try req_client.request(.GET, uri, .{
         .redirect_behavior = @enumFromInt(5),
-        .extra_headers = options.extra_headers,
+        .extra_headers = rh.extra,
         .headers = .{
             .user_agent = .{ .override = "bin-zig-cli" },
             .connection = .{ .override = "close" },
             .accept_encoding = .{ .override = "identity" },
+            .authorization = if (rh.authorization) |a| .{ .override = a } else .default,
         },
     });
     defer req.deinit();
@@ -344,7 +359,7 @@ fn downloadStreaming(allocator: std.mem.Allocator, client: *std.http.Client, url
     }
 }
 
-fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info: DownloadInfo, file: std.fs.File, watch: *timeout.Watch, options: DownloadOptions) !void {
+fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info: DownloadInfo, file: std.fs.File, watch: *timeout.Watch, options: DownloadOptions, slot_held: *bool) !void {
     // The signed release-asset URL is enormous; keep it out of normal output.
     std.log.debug("Downloading in {} parallel chunks ({d} bytes)", .{ options.threads, info.size });
 
@@ -438,7 +453,15 @@ fn downloadParallel(allocator: std.mem.Allocator, client: *std.http.Client, info
         const started_ms = std.time.milliTimestamp();
 
         while (true) {
-            if (watch.stalled()) break;
+            if (watch.stalled()) {
+                // This attempt is about to be abandoned; free its slot now so
+                // the retry on a fresh connection is not downgraded to stream.
+                if (slot_held.*) {
+                    slot_held.* = false;
+                    releaseChunkSlot();
+                }
+                break;
+            }
             var failed_any = false;
             for (failed_values) |fv| {
                 if (fv.load(.monotonic)) {
@@ -566,14 +589,20 @@ fn downloadChunk(ctx: *Context) void {
     defer ctx.allocator.free(headers);
     @memcpy(headers[0..ctx.extra_headers.len], ctx.extra_headers);
     headers[ctx.extra_headers.len] = .{ .name = "Range", .value = range_header };
+    const rh = http_util.splitAuth(ctx.allocator, headers) catch {
+        ctx.failed.store(true, .monotonic);
+        return;
+    };
+    defer ctx.allocator.free(rh.extra);
 
     var req = ctx.client.request(.GET, uri, .{
         .redirect_behavior = @enumFromInt(5),
-        .extra_headers = headers,
+        .extra_headers = rh.extra,
         .headers = .{
             .user_agent = .{ .override = "bin-zig-cli" },
             .connection = .{ .override = "close" },
             .accept_encoding = .{ .override = "identity" },
+            .authorization = if (rh.authorization) |a| .{ .override = a } else .default,
         },
     }) catch |err| {
         std.log.err("Thread {}: request failed: {any}", .{ ctx.id, err });
@@ -739,7 +768,7 @@ test "connection-level failures are retried, decisions are not" {
 
     // Permanent: the server answered, or the local environment said no.
     try std.testing.expect(!timeout.retryable(error.RequestFailed));
-    try std.testing.expect(!timeout.retryable(error.DownloadFailed));
+    try std.testing.expect(timeout.retryable(error.DownloadFailed)); // chunk/stream failures
     try std.testing.expect(!timeout.retryable(error.CertificateBundleLoadFailure));
     try std.testing.expect(!timeout.retryable(error.NoReleases));
     try std.testing.expect(!timeout.retryable(error.NoFile));

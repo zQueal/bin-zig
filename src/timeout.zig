@@ -157,8 +157,18 @@ pub const Watch = struct {
 };
 
 fn monotonicMillis() u32 {
-    return @truncate(@as(u64, @bitCast(std.time.milliTimestamp())));
+    // CLOCK_REALTIME can step backwards (NTP/VM), which would wrap the u32
+    // subtraction and trip every watch at once. Anchor on a monotonic Instant.
+    const now = std.time.Instant.now() catch
+        return @truncate(@as(u64, @bitCast(std.time.milliTimestamp())));
+    if (monotonic_epoch) |epoch| {
+        return @truncate(now.since(epoch) / std.time.ns_per_ms);
+    }
+    monotonic_epoch = now;
+    return 0;
 }
+
+var monotonic_epoch: ?std.time.Instant = null;
 
 /// Waits for an attempt to finish and reports whether it got there. Returns
 /// false when `watch` tripped first, meaning the caller should abandon the
@@ -302,7 +312,6 @@ pub fn retryable(err: anyerror) bool {
     return switch (err) {
         // The server answered, or there was nothing to answer with.
         error.RequestFailed, // non-2xx status
-        error.DownloadFailed,
         error.CertificateBundleLoadFailure,
         error.NoReleases,
         error.NoCompatibleFiles,

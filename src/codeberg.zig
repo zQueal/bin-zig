@@ -49,7 +49,8 @@ pub const Codeberg = struct {
             }
         }
 
-        const hostname = providers.Provider.hostString(uri) orelse return error.InvalidURL;
+        var host_buf: [std.Uri.host_name_max]u8 = undefined;
+        const hostname = try uri.getHost(&host_buf);
         const token = forgejoToken(allocator, hostname) catch "";
         const api_base = try std.fmt.allocPrint(allocator, "https://{s}/api/v1", .{hostname});
 
@@ -121,6 +122,7 @@ pub const Codeberg = struct {
             };
         }
 
+        if (release_json != .object) return error.InvalidResponse;
         var version: []const u8 = "";
         if (release_json.object.get("tag_name")) |t| {
                     if (t == .string) {
@@ -189,7 +191,7 @@ fn forgejoToken(allocator: std.mem.Allocator, host: []const u8) ![]const u8 {
     defer env_name.deinit(allocator);
     try env_name.appendSlice(allocator, "FORGEJO_TOKEN_");
     for (host) |c| {
-        const clean = if (std.ascii.isAlphanumeric(c)) std.ascii.toUpper(c) else '_';
+        const clean = if (std.ascii.isAlphanumeric(c)) c else '_';
         try env_name.append(allocator, clean);
     }
     if (std.process.getEnvVarOwned(allocator, env_name.items)) |t| {

@@ -7,6 +7,40 @@ const timeout = @import("timeout.zig");
 
 pub const max_json_body = 64 * 1024 * 1024;
 
+/// Authorization must be sent through Request.headers.authorization rather
+/// than extra_headers: Zig's client strips privileged headers on cross-domain
+/// redirects, so a GitHub token never reaches a signed release-asset CDN URL.
+pub const RequestHeaders = struct {
+    extra: []const std.http.Header = &.{},
+    authorization: ?[]const u8 = null,
+};
+
+pub fn splitAuth(allocator: std.mem.Allocator, headers: []const std.http.Header) !RequestHeaders {
+    var out = RequestHeaders{};
+    var count: usize = 0;
+    for (headers) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+            out.authorization = h.value;
+        } else {
+            count += 1;
+        }
+    }
+    if (count == headers.len) {
+        out.extra = headers;
+        return out;
+    }
+    const filtered = try allocator.alloc(std.http.Header, count);
+    var i: usize = 0;
+    for (headers) |h| {
+        if (!std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+            filtered[i] = h;
+            i += 1;
+        }
+    }
+    out.extra = filtered;
+    return out;
+}
+
 /// Builds an HTTP client that honours HTTP_PROXY, HTTPS_PROXY and ALL_PROXY.
 /// The 0.15.2 client only reads the environment when asked, so the reference's
 /// shared httpclient.Client behaviour needs this explicit call.
@@ -257,10 +291,19 @@ fn getBodyOnce(allocator: std.mem.Allocator, client: *std.http.Client, url: []co
     var decompress: std.http.Decompress = undefined;
     var transfer_buffer: [8192]u8 = undefined;
     var reader = resp.readerDecompressing(&transfer_buffer, &decompress, &decompress_buf);
-    // `allocRemaining` reads internally, so the watchdog measures the whole
-    // body here: API responses are small, so this is equivalent to measuring
-    // inactivity for anything that could legitimately take that long.
-    return reader.allocRemaining(allocator, .limited(limit));
+    // Read in chunks so `touch()` measures inactivity across the whole body.
+    var list = std.ArrayList(u8).empty;
+    errdefer list.deinit(allocator);
+    var buf: [8192]u8 = undefined;
+    while (true) {
+        const n = try reader.readSliceShort(&buf);
+        if (n == 0) break;
+        watch.touch();
+        if (list.items.len + n > limit) return error.StreamTooLong;
+        try list.appendSlice(allocator, buf[0..n]);
+    }
+    if (watch.stalled()) return error.Stalled;
+    return list.toOwnedSlice(allocator);
 }
 
 pub fn getJson(allocator: std.mem.Allocator, client: *std.http.Client, url: []const u8, extra_headers: []const std.http.Header) !std.json.Value {
