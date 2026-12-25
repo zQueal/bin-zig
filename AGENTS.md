@@ -56,7 +56,7 @@ the irreversible step.
 
 ```sh
 zig version                                   # must be 0.15.2
-zig build test --summary all                  # full test suite (currently 114 tests)
+zig build test --summary all                  # full test suite (currently 117 tests)
 zig build -Doptimize=ReleaseSafe              # native Windows release build
 zig build -Dtarget=x86-windows-gnu -Doptimize=ReleaseSafe
 zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe

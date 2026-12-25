@@ -914,7 +914,7 @@ pub fn checkExecutable(name: []const u8, data: []const u8) !void {
 
     if (data.len >= 4) {
         const magic = data[0..4];
-        if (std.mem.eql(u8, magic, "\x7fELF") or std.mem.eql(u8, magic, "MZ")) return;
+        if (std.mem.eql(u8, magic, "\x7fELF") or std.mem.startsWith(u8, data, "MZ")) return;
         const be = std.mem.readInt(u32, magic[0..4], .big);
         const le = std.mem.readInt(u32, magic[0..4], .little);
         for ([_]u32{ 0xfeedface, 0xfeedfacf, 0xcafebabe, 0xbebafeca, 0xcffaedfe, 0xcefaedfe }) |m| {
@@ -931,6 +931,14 @@ fn lowerExt(name: []const u8, buf: *[16]u8) []const u8 {
     const ext = std.fs.path.extension(name);
     const n = @min(ext.len, buf.len);
     return std.ascii.lowerString(buf[0..n], ext[0..n]);
+}
+
+test "assets: checkExecutable accepts PE, ELF, shebang and rejects HTML" {
+    try checkExecutable("ub.exe", "MZ\x90\x00\x03\x00\x00\x00");
+    try checkExecutable("tool", "\x7fELF\x02\x01\x01\x00");
+    try checkExecutable("tool", "#!/bin/sh\necho hi\n");
+    try checkExecutable("tool.cmd", "@echo off\r\n");
+    try std.testing.expectError(error.NotExecutable, checkExecutable("tool", "<html>Not Found</html>"));
 }
 
 fn sniffType(data: []const u8) FileType {
