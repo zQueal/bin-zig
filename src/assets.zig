@@ -903,6 +903,36 @@ pub fn isSupportedExt(filename: []const u8) bool {
 
 const FileType = enum { none, gz, xz, bz2, tar, zip };
 
+/// Rejects non-executable payloads such as HTML error pages before they can
+/// replace a working binary (upstream #327).
+pub fn checkExecutable(name: []const u8, data: []const u8) !void {
+    if (data.len >= 2 and data[0] == '#' and data[1] == '!') return;
+
+    var ext_buf: [16]u8 = undefined;
+    const ext = lowerExt(name, &ext_buf);
+    if (std.mem.eql(u8, ext, ".cmd") or std.mem.eql(u8, ext, ".bat") or std.mem.eql(u8, ext, ".ps1")) return;
+
+    if (data.len >= 4) {
+        const magic = data[0..4];
+        if (std.mem.eql(u8, magic, "\x7fELF") or std.mem.eql(u8, magic, "MZ")) return;
+        const be = std.mem.readInt(u32, magic[0..4], .big);
+        const le = std.mem.readInt(u32, magic[0..4], .little);
+        for ([_]u32{ 0xfeedface, 0xfeedfacf, 0xcafebabe, 0xbebafeca, 0xcffaedfe, 0xcefaedfe }) |m| {
+            if (be == m or le == m) return;
+        }
+        if (std.mem.eql(u8, ext, ".jar") and std.mem.eql(u8, magic, "PK\x03\x04")) return;
+    }
+
+    std.log.debug("{s} is not an executable file", .{name});
+    return error.NotExecutable;
+}
+
+fn lowerExt(name: []const u8, buf: *[16]u8) []const u8 {
+    const ext = std.fs.path.extension(name);
+    const n = @min(ext.len, buf.len);
+    return std.ascii.lowerString(buf[0..n], ext[0..n]);
+}
+
 fn sniffType(data: []const u8) FileType {
     if (data.len >= 2 and data[0] == 0x1f and data[1] == 0x8b) return .gz;
     if (data.len >= 6 and std.mem.eql(u8, data[0..6], &.{ 0xfd, '7', 'z', 'X', 'Z', 0x00 })) return .xz;

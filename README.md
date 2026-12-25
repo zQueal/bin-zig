@@ -27,7 +27,7 @@ zig build -Dtarget=x86-linux-musl -Doptimize=ReleaseSafe
 zig build -Dtarget=aarch64-linux-android -Doptimize=ReleaseSafe
 ```
 
-`zig build test` runs the 96-test suite (config, providers, goinstall,
+`zig build test` runs the 114-test suite (config, providers, goinstall,
 assets, download, http_util, github, install, update).
 
 On Windows you can also use `just install-zig` to fetch Zig 0.15.2 and
@@ -126,8 +126,9 @@ instead of failing with `Access is denied`.
 
 ### Other commands
 
-- `bin ensure` re-installs binaries whose file is missing or whose SHA-256 no
-  longer matches the stored hash (keeps the pinned state).
+- `bin ensure [-f]` re-installs binaries whose file is missing or whose SHA-256
+  no longer matches the stored hash (keeps the pinned state). `-f, --force`
+  skips those checks and re-installs every selected binary (upstream #326).
 - `bin pin <name|path...>` / `bin unpin` — pinned binaries are skipped by
   `update` (unless explicitly listed).
 - `bin prune [-f]` removes config entries for binaries missing from disk

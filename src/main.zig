@@ -167,7 +167,16 @@ fn run(allocator: std.mem.Allocator, env: std.process.EnvMap, args: []const []co
     } else if (std.mem.eql(u8, cmd_name, "remove")) {
         return remove_cmd.remove(allocator, &conf, env, argv[1..]);
     } else if (std.mem.eql(u8, cmd_name, "ensure")) {
-        return ensure_cmd.ensure(allocator, &conf, env, argv[1..]);
+        var force = false;
+        var ensure_args = std.ArrayList([]const u8).empty;
+        for (argv[1..]) |a| {
+            if (std.mem.eql(u8, a, "-f") or std.mem.eql(u8, a, "--force")) {
+                force = true;
+            } else {
+                try ensure_args.append(allocator, a);
+            }
+        }
+        return ensure_cmd.ensure(allocator, &conf, env, ensure_args.items, force);
     } else if (std.mem.eql(u8, cmd_name, "pin")) {
         return pin_cmd.pin(allocator, &conf, env, argv[1..], true);
     } else if (std.mem.eql(u8, cmd_name, "unpin")) {
@@ -435,7 +444,8 @@ fn printCommandHelp(command: []const u8) void {
             \\  ensure, e
             \\
             \\Flags:
-            \\  -h, --help   help for ensure
+            \\  -f, --force   Re-install binaries without checking the hash
+            \\  -h, --help    help for ensure
             \\
             \\Global Flags:
             \\      --debug   Enable debug mode

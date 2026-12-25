@@ -7,7 +7,7 @@ const providers = @import("providers.zig");
 
 /// Mirrors cmd/ensure.go: verifies each managed binary, re-installing when it
 /// is missing or its SHA-256 hash does not match the stored one.
-pub fn ensure(allocator: std.mem.Allocator, conf: *config.Config, env: std.process.EnvMap, args: []const []const u8) !void {
+pub fn ensure(allocator: std.mem.Allocator, conf: *config.Config, env: std.process.EnvMap, args: []const []const u8, force: bool) !void {
     // Process-lifetime and thread-safe: a stalled attempt can be abandoned while
     // still inside this client (see timeout.zig), so it is never torn down, and
     // its allocator must be safe to use from the attempt threads.
@@ -43,16 +43,18 @@ pub fn ensure(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
         const ep = try config.expandEnv(allocator, bin_cfg.path, env);
         defer allocator.free(ep);
 
-        const stat = std.fs.cwd().statFile(ep) catch |err| switch (err) {
-            error.FileNotFound => null,
-            else => continue, // other stat errors: skip
-        };
+        if (!force) {
+            const stat = std.fs.cwd().statFile(ep) catch |err| switch (err) {
+                error.FileNotFound => null,
+                else => continue, // other stat errors: skip
+            };
 
-        if (stat != null) {
-            // File exists: verify the hash.
-            const actual_hash = try fileHashHex(allocator, ep);
-            if (std.mem.eql(u8, actual_hash, bin_cfg.hash)) continue;
-            std.log.info("{s} hash does not match with config's, re-installing", .{ep});
+            if (stat != null) {
+                // File exists: verify the hash.
+                const actual_hash = try fileHashHex(allocator, ep);
+                if (std.mem.eql(u8, actual_hash, bin_cfg.hash)) continue;
+                std.log.info("{s} hash does not match with config's, re-installing", .{ep});
+            }
         }
 
         var provider = providers.Provider.new(allocator, bin_cfg.url, bin_cfg.provider) catch |err| {

@@ -76,6 +76,7 @@ fn configPath(allocator: std.mem.Allocator, env: std.process.EnvMap, path: []con
 /// saveToDisk writes the data atomically via ".new"/".old" siblings and
 /// returns the hex SHA-256 of the written bytes (mirrors cmd/saveToDisk).
 pub fn saveToDisk(allocator: std.mem.Allocator, env: std.process.EnvMap, name: []const u8, version: []const u8, data: []const u8, path: []const u8, overwrite: bool, deferred: ?*bool) ![]const u8 {
+    try assets.checkExecutable(name, data);
     const epath = try config.expandEnv(allocator, path, env);
     const dir = std.fs.path.dirname(epath) orelse ".";
     const base = std.fs.path.basename(epath);
@@ -361,11 +362,11 @@ test "saveToDisk: replaces a target whose .old sibling cannot be removed" {
     var env = std.process.EnvMap.init(allocator);
     defer env.deinit();
 
-    const hash = try saveToDisk(allocator, env, "victim", "v2", "new binary", target, true, null);
+    const hash = try saveToDisk(allocator, env, "victim", "v2", "#!/bin/sh\necho new\n", target, true, null);
     try std.testing.expectEqual(@as(usize, 64), hash.len);
 
     const got = try readFileAt(allocator, target);
-    try std.testing.expectEqualStrings("new binary", got);
+    try std.testing.expectEqualStrings("#!/bin/sh\necho new\n", got);
 
     // The sibling that could not be removed is left untouched, and the name
     // stepped over for it is cleaned up again.
@@ -392,15 +393,34 @@ test "saveToDisk: reclaims the plain .old sibling when it can be deleted" {
     var env = std.process.EnvMap.init(allocator);
     defer env.deinit();
 
-    _ = try saveToDisk(allocator, env, "victim", "v2", "new binary", target, true, null);
+    _ = try saveToDisk(allocator, env, "victim", "v2", "#!/bin/sh\necho new\n", target, true, null);
 
     const got = try readFileAt(allocator, target);
-    try std.testing.expectEqualStrings("new binary", got);
+    try std.testing.expectEqualStrings("#!/bin/sh\necho new\n", got);
 
     // A deletable sibling is reused rather than numbered, and nothing is left
     // behind.
     try std.testing.expect(!fileExists(plain));
     try std.testing.expect(!fileExists(stepped));
+}
+
+test "saveToDisk refuses a non-executable download" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = scratchAllocator(&arena);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(allocator, ".");
+    const target = try std.fs.path.join(allocator, &[_][]const u8{ dir, "victim" });
+    try writeFileAt(target, "#!/bin/sh\necho old\n");
+
+    var env = std.process.EnvMap.init(allocator);
+    defer env.deinit();
+
+    try std.testing.expectError(error.NotExecutable,
+        saveToDisk(allocator, env, "victim", "v2", "<html>Not Found</html>", target, true, null));
+    try std.testing.expectEqualStrings("#!/bin/sh\necho old\n", try readFileAt(allocator, target));
 }
 
 test "configPath keeps an env variable when it expands to an absolute path" {

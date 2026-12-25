@@ -378,6 +378,16 @@ pub fn getDefaultPath(allocator: std.mem.Allocator, env: std.process.EnvMap) ![]
     }
 
     if (opts.items.len == 0) {
+        // Last resort on Unix: create $HOME/.local/bin when it is already in
+        // PATH, so a fresh install works before that directory exists (#332).
+        if (builtin.os.tag != .windows) {
+            var pit = std.mem.splitScalar(u8, path_env, separator);
+            while (pit.next()) |p| {
+                if (createUserLocalBin(allocator, env, p)) {
+                    return try allocator.dupe(u8, p);
+                }
+            }
+        }
         return error.NoWritablePath;
     }
 
@@ -389,6 +399,21 @@ pub fn checkDirExistsAndWritable(dir: []const u8) !void {
         return error.NotDir;
     }
     try checkWritable(dir);
+}
+
+fn createUserLocalBin(allocator: std.mem.Allocator, env: std.process.EnvMap, dir: []const u8) bool {
+    const home = env.get("HOME") orelse env.get("USERPROFILE") orelse return false;
+    const expected = std.fs.path.join(allocator, &[_][]const u8{ home, ".local", "bin" }) catch return false;
+    defer allocator.free(expected);
+    const resolved_dir = std.fs.path.resolve(allocator, &.{dir}) catch return false;
+    defer allocator.free(resolved_dir);
+    const resolved_expected = std.fs.path.resolve(allocator, &.{expected}) catch return false;
+    defer allocator.free(resolved_expected);
+    if (!std.mem.eql(u8, resolved_dir, resolved_expected)) return false;
+    if (pathExists(dir)) return false;
+    std.fs.cwd().makePath(dir) catch return false;
+    std.log.info("Created {s}", .{dir});
+    return true;
 }
 
 fn checkWritable(dir: []const u8) !void {
@@ -478,4 +503,25 @@ pub fn getBinPath(allocator: std.mem.Allocator, conf: *Config, env: std.process.
         }
     }
     return error.BinPathNotFound;
+}
+
+test "config: creates missing $HOME/.local/bin only for that exact path" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(allocator, ".");
+    const local_bin = try std.fs.path.join(allocator, &.{ home, ".local", "bin" });
+    const other = try std.fs.path.join(allocator, &.{ home, "other" });
+
+    var env = std.process.EnvMap.init(allocator);
+    defer env.deinit();
+    try env.put("HOME", home);
+
+    try std.testing.expect(!createUserLocalBin(allocator, env, other));
+    try std.testing.expect(!pathExists(other));
+    try std.testing.expect(createUserLocalBin(allocator, env, local_bin));
+    try std.testing.expect(isDir(local_bin));
 }
