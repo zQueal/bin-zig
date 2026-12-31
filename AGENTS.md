@@ -56,7 +56,7 @@ the irreversible step.
 
 ```sh
 zig version                                   # must be 0.15.2
-zig build test --summary all                  # full test suite (currently 117 tests)
+zig build test --summary all                  # full test suite (currently 142 tests)
 zig build -Doptimize=ReleaseSafe              # native Windows release build
 zig build -Dtarget=x86-windows-gnu -Doptimize=ReleaseSafe
 zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe
@@ -111,7 +111,7 @@ single source for `-v`, and
 
 ## Syncing upstream
 
-**Last synced upstream tag: `v0.30.1`** (ported in release `v1.1.0`). Update
+**Last synced upstream tag: `v0.30.4`** (ported in release `v1.1.6`). Update
 this line every time a sync completes.
 
 One-time setup:

@@ -367,7 +367,7 @@ pub const Filter = struct {
             };
             total += n;
         }
-        self.name = decompressedName(self.name);
+        self.name = gzipHeaderName(data) orelse decompressedName(self.name);
         return .{ .data = try out.toOwnedSlice(), .name = self.name };
     }
 
@@ -410,14 +410,24 @@ pub const Filter = struct {
         return .{ .data = try allocator.dupe(u8, result.stdout), .name = self.name };
     }
 
-    /// Names a bare compressed binary after the asset it came from, dropping
-    /// the compression extension: bzip2 and xz streams carry no file name at
-    /// all, and releases gzip streams without a header name, so "restic.xz"
-    /// decompresses to "restic" rather than being installed as "restic.xz"
+    /// Names a bare compressed binary after its gzip header when present,
+    /// dropping any directory part (upstream #333); otherwise after the asset
+    /// it came from, dropping the compression extension. bzip2 and xz streams
+    /// carry no file name at all, and some gzip streams have no header name, so
+    /// "restic.xz" decompresses to "restic" rather than "restic.xz"
     /// (marcosnils/bin#160, fixed upstream by #308). Archives are unaffected —
     /// processTar/processZip name the extracted file from the entry itself.
     fn decompressedName(name: []const u8) []const u8 {
         return std.fs.path.stem(name);
+    }
+
+    fn gzipHeaderName(data: []const u8) ?[]const u8 {
+        if (data.len < 10 or data[0] != 0x1f or data[1] != 0x8b or data[2] != 8) return null;
+        if (data[3] & 0x08 == 0) return null; // FNAME flag
+        var i: usize = 10;
+        while (i < data.len and data[i] != 0) : (i += 1) {}
+        if (i == data.len or i == 10) return null;
+        return std.fs.path.basename(data[10..i]);
     }
 
     fn processTar(self: *Filter, allocator: std.mem.Allocator, data: []const u8) !ProcessedFile {
@@ -435,14 +445,12 @@ pub const Filter = struct {
             while (try it.next()) |file| {
                 if (file.kind == .directory) continue;
                 if (file.kind != .file) continue;
-                if (!self.opts.skip_path_check and self.opts.package_path.len > 0 and !self.packagePathMatches(allocator, file.name)) continue;
                 try entries.append(allocator, .{ .name = try allocator.dupe(u8, file.name), .mode = file.mode });
             }
         }
 
-        const chosen = try self.selectArchiveEntry(allocator, entries.items);
+        const chosen = try self.selectArchiveEntry(allocator, "tar", entries.items);
         if (chosen == null) {
-            std.log.err("no files found in tar archive, use -p flag to manually select . PackagePath [{s}]", .{self.opts.package_path});
             return error.NoFilesInArchive;
         }
         const chosen_name = chosen.?;
@@ -521,9 +529,8 @@ pub const Filter = struct {
         defer entries.deinit(allocator);
         try collectZipEntries(allocator, out_dir, "", &entries);
 
-        const chosen = try self.selectArchiveEntry(allocator, entries.items);
+        const chosen = try self.selectArchiveEntry(allocator, "zip", entries.items);
         if (chosen == null) {
-            std.log.err("No files found in zip archive. PackagePath [{s}]", .{self.opts.package_path});
             return error.NoFilesInArchive;
         }
         const chosen_name = chosen.?;
@@ -543,26 +550,44 @@ pub const Filter = struct {
         };
     }
 
-    /// selectArchiveEntry applies the executable filter, name-pattern file
-    /// filter and asset scoring to the archive entries, returning the chosen
-    /// entry name (or null when there are no candidates).
-    fn selectArchiveEntry(self: *Filter, allocator: std.mem.Allocator, entries: []const EntryInfo) !?[]const u8 {
+    /// selectArchiveEntry picks the file to install from an archive: the one at
+    /// the stored package path or, if that path is gone, another candidate
+    /// chosen by the user (upstream #336). Otherwise it applies the executable
+    /// filter, name pattern and asset scoring; returns null when no candidates.
+    fn selectArchiveEntry(self: *Filter, allocator: std.mem.Allocator, kind: []const u8, entries: []const EntryInfo) !?[]const u8 {
+        var pool = entries;
+        var matched_buf = std.ArrayList(EntryInfo).empty;
+        defer matched_buf.deinit(allocator);
+        var moved = false;
+        if (self.opts.package_path.len > 0 and !self.opts.skip_path_check) {
+            for (entries) |e| {
+                if (self.packagePathMatches(allocator, e.name)) try matched_buf.append(allocator, e);
+            }
+            if (matched_buf.items.len > 0) {
+                pool = matched_buf.items;
+            } else {
+                moved = true;
+            }
+        }
+
         var exec_files = std.ArrayList(EntryInfo).empty;
         defer exec_files.deinit(allocator);
-
-        for (entries) |e| {
+        for (pool) |e| {
             if (e.mode & 0o111 != 0) try exec_files.append(allocator, e);
         }
 
-        var candidates = entries;
+        var candidates = pool;
         if (exec_files.items.len > 0) {
-            std.log.debug("Filtering tar candidates to {d} executable file(s)", .{exec_files.items.len});
+            std.log.debug("Filtering {s} candidates to {d} executable file(s)", .{ kind, exec_files.items.len });
             candidates = exec_files.items;
         } else {
-            std.log.debug("No executable files found in tar archive, considering all files", .{});
+            std.log.debug("No executable files found in {s} archive, considering all files", .{kind});
         }
 
-        if (candidates.len == 0) return null;
+        if (candidates.len == 0) {
+            std.log.err("no files found in {s} archive", .{kind});
+            return null;
+        }
 
         var filtered = candidates;
         var filtered_buf = std.ArrayList(EntryInfo).empty;
@@ -583,12 +608,61 @@ pub const Filter = struct {
             filtered = filtered_buf.items;
         }
 
+        if (moved) return try self.selectMovedFile(allocator, filtered);
+
         var asset_list = std.ArrayList(Asset).empty;
         defer asset_list.deinit(allocator);
         for (filtered) |e| try asset_list.append(allocator, .{ .name = e.name });
 
         const picked = try self.filterAssets(allocator, self.repo_name, asset_list.items);
         return picked.name;
+    }
+
+    /// selectMovedFile replaces a stored package path that is no longer in the
+    /// archive. Candidates are not scored: that could silently replace the
+    /// installed binary with another program matching the repo name better.
+    fn selectMovedFile(self: *Filter, allocator: std.mem.Allocator, candidates: []const EntryInfo) ![]const u8 {
+        const package_path = self.opts.package_path;
+        std.log.warn("{s} is no longer in the archive", .{package_path});
+        if (candidates.len == 1) {
+            std.log.info("Using {s}, the only candidate", .{candidates[0].name});
+            return candidates[0].name;
+        }
+
+        var names = try allocator.alloc([]const u8, candidates.len);
+        defer allocator.free(names);
+        for (candidates, 0..) |e, i| names[i] = e.name;
+        std.mem.sort([]const u8, names, {}, struct {
+            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lessThan);
+
+        const default_idx = try defaultMovedIndex(allocator, package_path, self.opts.preferred_version, self.opts.current_version, names);
+        const choice = options_mod.selectWithDefault("Select the file to use from now on:", names, default_idx) catch |err| {
+            const joined = try std.mem.join(allocator, ", ", names);
+            std.log.err("{s} is no longer in the archive and no other file was selected from [{s}]: {s}", .{ package_path, joined, @errorName(err) });
+            return err;
+        };
+        return choice;
+    }
+
+    /// Returns the index of the sole candidate whose sanitized basename matches
+    /// the previously installed entry, or null when the default is ambiguous.
+    fn defaultMovedIndex(allocator: std.mem.Allocator, package_path: []const u8, preferred_version: []const u8, current_version: []const u8, names: []const []const u8) !?usize {
+        const base = try sanitizeName(allocator, std.fs.path.basename(package_path), preferred_version);
+        defer allocator.free(base);
+        var same_name: usize = 0;
+        var default_idx: ?usize = null;
+        for (names, 0..) |name, i| {
+            const candidate_base = try sanitizeName(allocator, std.fs.path.basename(name), current_version);
+            defer allocator.free(candidate_base);
+            if (std.mem.eql(u8, candidate_base, base)) {
+                same_name += 1;
+                default_idx = i;
+            }
+        }
+        return if (same_name == 1) default_idx else null;
     }
 
     fn packagePathMatches(self: *Filter, allocator: std.mem.Allocator, entry_name: []const u8) bool {
@@ -1260,4 +1334,41 @@ fn bzip2Available() bool {
     // Anything that actually ran counts, including an applet that rejects the
     // flag (BusyBox exits non-zero for --version).
     return result.term == .Exited;
+}
+
+// Upstream #333: a gzip stream can carry its own file name in the header. Use
+// that name (without any directory part) instead of deriving one from the asset.
+const restic_gz_named = [_]u8{ 31, 139, 8, 8, 0, 0, 0, 0, 0, 3 } ++ "restic_0.15.1_linux_amd64" ++ [_]u8{0} ++ restic_gz[10..].*;
+const restic_gz_path = [_]u8{ 31, 139, 8, 8, 0, 0, 0, 0, 0, 3 } ++ "../restic_0.15.1_linux_amd64" ++ [_]u8{0} ++ restic_gz[10..].*;
+
+test "assets: a bare .gz binary uses the gzip header name" {
+    try expectBareCompressedName("restic.gz", restic_gz_named);
+    try expectBareCompressedName("restic_path.gz", restic_gz_path);
+}
+
+// Upstream #336: when the stored package path disappears from a new release's
+// archive, pick another file only unambiguously; never silently substitute a
+// different program because it matches the repo name better.
+test "assets: a moved archive path picks the only remaining candidate" {
+    const allocator = testing.allocator;
+    var opts = FilterOpts{ .package_path = "beta", .current_version = "v2.0.0" };
+    var f = Filter.init(&opts);
+    const entries = [_]EntryInfo{.{ .name = "bin/renamed", .mode = 0o755 }};
+    const chosen = try f.selectArchiveEntry(allocator, "tar", &entries);
+    try testing.expectEqualStrings("bin/renamed", chosen.?);
+}
+
+test "assets: a moved archive path has a default only for a unique same name" {
+    const allocator = testing.allocator;
+    const names = [_][]const u8{ "bin/alpha", "bin/beta" };
+    const idx = try Filter.defaultMovedIndex(allocator, "beta", "v1.0.0", "v2.0.0", &names);
+    try testing.expectEqual(@as(?usize, 1), idx);
+
+    // Ambiguous same-name candidates: no default.
+    const ambiguous = [_][]const u8{ "a/beta", "b/beta" };
+    try testing.expectEqual(@as(?usize, null), try Filter.defaultMovedIndex(allocator, "beta", "v1.0.0", "v2.0.0", &ambiguous));
+
+    // bin/alpha matches the repo name better, but it is not the installed file.
+    const no_match = [_][]const u8{ "bin/alpha", "bin/other" };
+    try testing.expectEqual(@as(?usize, null), try Filter.defaultMovedIndex(allocator, "beta", "v1.0.0", "v2.0.0", &no_match));
 }

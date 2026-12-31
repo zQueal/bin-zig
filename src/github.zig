@@ -256,13 +256,15 @@ pub const GitHub = struct {
     }
 
     /// Extra headers for asset downloads. download.zig moves Authorization into
-    /// the client's privileged header so redirects strip it automatically.
-    pub fn downloadHeaders(self: *const GitHub, allocator: std.mem.Allocator) []const std.http.Header {
-        if (self.token.len == 0) {
-            return &.{.{ .name = "Accept", .value = "application/octet-stream" }};
+    /// the request headers, and http_util.openAuthGet drops it off-origin
+    /// (upstream #337).
+    pub fn downloadHeaders(self: *const GitHub, allocator: std.mem.Allocator, asset_url: []const u8) []const std.http.Header {
+        const accept = &[_]std.http.Header{.{ .name = "Accept", .value = "application/octet-stream" }};
+        if (self.token.len == 0 or !http_util.sameOrigin(asset_url, self.api_base)) {
+            return accept;
         }
         const headers = allocator.alloc(std.http.Header, 2) catch return &.{};
-        headers[0] = .{ .name = "Accept", .value = "application/octet-stream" };
+        headers[0] = accept[0];
         const auth = std.fmt.allocPrint(allocator, "token {s}", .{self.token}) catch return &.{};
         headers[1] = .{ .name = "Authorization", .value = auth };
         return headers;
@@ -412,4 +414,18 @@ test "github: token env precedence" {
 
     try env.put("GITHUB_AUTH_TOKEN", "");
     try std.testing.expectEqualStrings("from-github-token", tokenFromEnv(&env));
+}
+
+test "github: download token is scoped to the API origin" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const p = GitHub{
+        .owner = "o", .repo = "r", .tag = "", .token = "secret",
+        .filter = "", .api_base = "https://ghes.test/api/v3", .host = "ghes.test",
+    };
+    const same = p.downloadHeaders(allocator, "https://ghes.test/asset");
+    try std.testing.expectEqual(@as(usize, 2), same.len);
+    const other = p.downloadHeaders(allocator, "https://cdn.test/asset");
+    try std.testing.expectEqual(@as(usize, 1), other.len);
 }

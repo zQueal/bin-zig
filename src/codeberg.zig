@@ -13,6 +13,7 @@ pub const Codeberg = struct {
     tag: []const u8,
     token: []const u8,
     api_base: []const u8,
+    origin: []const u8,
 
     pub fn init(allocator: std.mem.Allocator, uri: std.Uri, provider_name: []const u8) !Codeberg {
         var segments = std.ArrayList([]const u8).empty;
@@ -52,7 +53,12 @@ pub const Codeberg = struct {
         var host_buf: [std.Uri.host_name_max]u8 = undefined;
         const hostname = try uri.getHost(&host_buf);
         const token = forgejoToken(allocator, hostname) catch "";
-        const api_base = try std.fmt.allocPrint(allocator, "https://{s}/api/v1", .{hostname});
+        const host_port = if (uri.port) |p|
+            try std.fmt.allocPrint(allocator, "{s}:{d}", .{ hostname, p })
+        else
+            hostname;
+        const origin = try std.fmt.allocPrint(allocator, "https://{s}", .{host_port});
+        const api_base = try std.fmt.allocPrint(allocator, "{s}/api/v1", .{origin});
 
         return .{
             .id = if (std.mem.eql(u8, provider_name, "forgejo")) "forgejo" else "codeberg",
@@ -61,6 +67,7 @@ pub const Codeberg = struct {
             .tag = tag,
             .token = token,
             .api_base = api_base,
+            .origin = origin,
         };
     }
 
@@ -79,14 +86,13 @@ pub const Codeberg = struct {
     }
 
     /// Extra headers for asset downloads.
-    pub fn downloadHeaders(self: *const Codeberg, allocator: std.mem.Allocator) []const std.http.Header {
-        if (self.token.len == 0) {
-            return &.{
-                .{ .name = "Accept", .value = "application/octet-stream" },
-            };
+    pub fn downloadHeaders(self: *const Codeberg, allocator: std.mem.Allocator, asset_url: []const u8) []const std.http.Header {
+        const accept = &[_]std.http.Header{.{ .name = "Accept", .value = "application/octet-stream" }};
+        if (self.token.len == 0 or !http_util.sameOrigin(asset_url, self.origin)) {
+            return accept;
         }
         const headers = allocator.alloc(std.http.Header, 2) catch return &.{};
-        headers[0] = .{ .name = "Accept", .value = "application/octet-stream" };
+        headers[0] = accept[0];
         const auth = std.fmt.allocPrint(allocator, "token {s}", .{self.token}) catch {
             return &.{};
         };
@@ -187,6 +193,12 @@ pub const Codeberg = struct {
 /// Host-scoped Forgejo token, falling back to CODEBERG_TOKEN on Codeberg hosts
 /// (upstream #325). Never sends one instance's token to another.
 fn forgejoToken(allocator: std.mem.Allocator, host: []const u8) ![]const u8 {
+    var env = try std.process.getEnvMap(allocator);
+    defer env.deinit();
+    return try forgejoTokenFrom(allocator, &env, host);
+}
+
+fn forgejoTokenFrom(allocator: std.mem.Allocator, env: *const std.process.EnvMap, host: []const u8) ![]const u8 {
     var env_name = std.ArrayList(u8).empty;
     defer env_name.deinit(allocator);
     try env_name.appendSlice(allocator, "FORGEJO_TOKEN_");
@@ -194,11 +206,41 @@ fn forgejoToken(allocator: std.mem.Allocator, host: []const u8) ![]const u8 {
         const clean = if (std.ascii.isAlphanumeric(c)) c else '_';
         try env_name.append(allocator, clean);
     }
-    if (std.process.getEnvVarOwned(allocator, env_name.items)) |t| {
+    if (env.get(env_name.items)) |t| {
         if (t.len > 0) return t;
-    } else |_| {}
-    if (std.mem.indexOf(u8, host, "codeberg") != null) {
-        return std.process.getEnvVarOwned(allocator, "CODEBERG_TOKEN") catch "";
+    }
+    if (std.ascii.eqlIgnoreCase(host, "codeberg.org")) {
+        return env.get("CODEBERG_TOKEN") orelse "";
     }
     return "";
+}
+
+test "codeberg: CODEBERG_TOKEN falls back only on codeberg.org" {
+    const allocator = std.testing.allocator;
+    var env = std.process.EnvMap.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("CODEBERG_TOKEN", "cb-token");
+    try env.put("FORGEJO_TOKEN_git_example_com", "forge-token");
+
+    try std.testing.expectEqualStrings("cb-token", try forgejoTokenFrom(allocator, &env, "codeberg.org"));
+    try std.testing.expectEqualStrings("cb-token", try forgejoTokenFrom(allocator, &env, "CODEBERG.org"));
+    try std.testing.expectEqualStrings("forge-token", try forgejoTokenFrom(allocator, &env, "git.example.com"));
+    try std.testing.expectEqualStrings("", try forgejoTokenFrom(allocator, &env, "codeberg.org.example.com"));
+    try std.testing.expectEqualStrings("", try forgejoTokenFrom(allocator, &env, "notcodeberg.org"));
+}
+
+test "codeberg: download token is scoped to the instance origin" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const p = Codeberg{
+        .owner = "o", .repo = "r", .tag = "", .token = "secret",
+        .api_base = "https://forge.test:3000/api/v1", .origin = "https://forge.test:3000",
+    };
+    const same = p.downloadHeaders(allocator, "https://FORGE.TEST:3000/asset");
+    try std.testing.expect(same.len == 2);
+    try std.testing.expectEqualStrings("Authorization", same[1].name);
+    const other = p.downloadHeaders(allocator, "https://other.test/asset");
+    try std.testing.expect(other.len == 1);
+    try std.testing.expectEqualStrings("Accept", other[0].name);
 }

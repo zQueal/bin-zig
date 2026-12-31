@@ -93,7 +93,8 @@ pub const GitLab = struct {
     }
 
     /// Extra headers for asset downloads.
-    pub fn downloadHeaders(self: *const GitLab, allocator: std.mem.Allocator) []const std.http.Header {
+    pub fn downloadHeaders(self: *const GitLab, allocator: std.mem.Allocator, asset_url: []const u8) []const std.http.Header {
+        if (!http_util.sameOrigin(asset_url, self.api_base)) return &.{};
         return self.authHeaders(allocator);
     }
 
@@ -380,3 +381,18 @@ const MarkdownLinkIter = struct {
         return null;
     }
 };
+
+test "gitlab: download token is scoped to the instance origin" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const p = GitLab{
+        .owner = "o", .repo = "r", .tag = "", .token = "secret",
+        .api_base = "https://gitlab.test/api/v4",
+    };
+    const same = p.downloadHeaders(allocator, "https://gitlab.test:443/asset");
+    try std.testing.expectEqual(@as(usize, 1), same.len);
+    try std.testing.expectEqualStrings("PRIVATE-TOKEN", same[0].name);
+    const other = p.downloadHeaders(allocator, "https://other.test/asset");
+    try std.testing.expectEqual(@as(usize, 0), other.len);
+}

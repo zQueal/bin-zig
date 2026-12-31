@@ -212,7 +212,7 @@ fn fetchGitHubLike(
     const gf = try filter.filterAssets(allocator, release.repo_name, release.assets);
 
     var gf_with_headers = gf;
-    gf_with_headers.extra_headers = src.downloadHeaders(allocator);
+    gf_with_headers.extra_headers = src.downloadHeaders(allocator, gf.url);
 
     const processed = try filter.processURL(allocator, client, gf_with_headers);
     return .{

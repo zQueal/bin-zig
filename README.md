@@ -255,9 +255,11 @@ installed and logged in, its token is used
 ## Versioning
 
 Releases are tagged `vX.Y.Z`, starting at **v1.0.0** — the port matches the
-reference's feature set (marcosnils/bin v0.30.1, including the v0.29.4 install
+reference's feature set (marcosnils/bin v0.30.4, including the v0.29.4 install
 and update fixes #312 and #313, the v0.30.0 gh CLI token change #321,
-the Forgejo provider #325 and env-var config paths #331) and
+the Forgejo provider #325, env-var config paths #331, `~/.local/bin` creation
+#332, gzip header names #333, GitLab non-semver releases #334, archive paths
+#335 and #336, and host-scoped download tokens #337) and
 the fixes listed above, so it is no longer a moving `dev` build.
 `bin -v/--version` prints the version from `src/version.zig`; bump that and
 `.version` in `build.zig.zon` together.

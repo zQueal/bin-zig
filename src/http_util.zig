@@ -7,38 +7,112 @@ const timeout = @import("timeout.zig");
 
 pub const max_json_body = 64 * 1024 * 1024;
 
-/// Authorization must be sent through Request.headers.authorization rather
-/// than extra_headers: Zig's client strips privileged headers on cross-domain
-/// redirects, so a GitHub token never reaches a signed release-asset CDN URL.
-pub const RequestHeaders = struct {
-    extra: []const std.http.Header = &.{},
-    authorization: ?[]const u8 = null,
+/// SameOrigin reports whether two URLs share scheme, host and port, using the
+/// default port for each scheme (upstream #337).
+pub fn sameOrigin(a: []const u8, b: []const u8) bool {
+    const ua = std.Uri.parse(a) catch return false;
+    const ub = std.Uri.parse(b) catch return false;
+    const ha = uriHost(ua) orelse return false;
+    const hb = uriHost(ub) orelse return false;
+    return std.ascii.eqlIgnoreCase(ua.scheme, ub.scheme) and
+        std.ascii.eqlIgnoreCase(ha, hb) and
+        uriPort(ua) == uriPort(ub);
+}
+
+pub const GetOptions = struct {
+    extra_headers: []const std.http.Header = &.{},
+    user_agent: []const u8 = "bin-zig-cli",
+    /// null keeps the client's default (keep-alive) behaviour.
+    connection: ?[]const u8 = "close",
+    /// null allows the client's default (compressed) response encodings.
+    accept_encoding: ?[]const u8 = "identity",
+    watch: ?*timeout.Watch = null,
 };
 
-pub fn splitAuth(allocator: std.mem.Allocator, headers: []const std.http.Header) !RequestHeaders {
-    var out = RequestHeaders{};
+pub const GetResult = struct {
+    resp: std.http.Client.Response,
+    final_url: []const u8,
+};
+
+/// GET with redirects followed explicitly so credential headers are dropped as
+/// soon as a hop leaves the original URL's origin (upstream #337). Zig 0.15.2
+/// does not strip custom headers on redirects. `req` is caller-owned (starts
+/// null); `resp.request` points into it on return.
+pub fn openAuthGet(
+    allocator: std.mem.Allocator,
+    client: *std.http.Client,
+    url: []const u8,
+    req: *?std.http.Client.Request,
+    head_buf: []u8,
+    opts: GetOptions,
+) !GetResult {
+    var redirect_buf: [8192]u8 = undefined;
+    var current = url;
+    var hops: usize = 0;
+    while (true) {
+        const uri = try std.Uri.parse(current);
+        const with_creds = sameOrigin(current, url);
+        const headers = if (with_creds) opts.extra_headers else try stripCredentials(allocator, opts.extra_headers);
+        defer if (!with_creds) allocator.free(headers);
+
+        req.* = try client.request(.GET, uri, .{
+            .redirect_behavior = .unhandled,
+            .extra_headers = headers,
+            .headers = .{
+                .user_agent = .{ .override = opts.user_agent },
+                .connection = if (opts.connection) |c| .{ .override = c } else .default,
+                .accept_encoding = if (opts.accept_encoding) |a| .{ .override = a } else .default,
+                .authorization = .omit,
+            },
+        });
+        const r = &(req.*.?);
+        if (opts.watch) |w| w.trackRequest(r);
+        try r.sendBodiless();
+        const resp = try r.receiveHead(head_buf);
+        if (opts.watch) |w| w.trackRequest(r);
+
+        if (resp.head.status.class() != .redirect) {
+            return .{ .resp = resp, .final_url = try allocator.dupe(u8, current) };
+        }
+        hops += 1;
+        if (hops > 10) return error.TooManyHttpRedirects;
+        const loc = resp.head.location orelse return error.HttpRedirectLocationMissing;
+        if (loc.len > redirect_buf.len) return error.HttpRedirectLocationOversize;
+        @memcpy(redirect_buf[0..loc.len], loc);
+        var aux_buf: []u8 = redirect_buf[0..];
+        const next_uri = try uri.resolveInPlace(loc.len, &aux_buf);
+        const next_url = try std.fmt.allocPrint(allocator, "{f}", .{next_uri});
+
+        var discard_buf: [1024]u8 = undefined;
+        const body_reader = r.reader.bodyReader(&discard_buf, resp.head.transfer_encoding, resp.head.content_length);
+        _ = body_reader.discardRemaining() catch {
+            r.connection.?.closing = true;
+        };
+        r.deinit();
+        req.* = null;
+        current = next_url;
+    }
+}
+
+fn stripCredentials(allocator: std.mem.Allocator, headers: []const std.http.Header) ![]const std.http.Header {
     var count: usize = 0;
     for (headers) |h| {
-        if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
-            out.authorization = h.value;
-        } else {
-            count += 1;
-        }
+        if (!isCredential(h.name)) count += 1;
     }
-    if (count == headers.len) {
-        out.extra = headers;
-        return out;
-    }
+    if (count == headers.len) return headers;
     const filtered = try allocator.alloc(std.http.Header, count);
     var i: usize = 0;
     for (headers) |h| {
-        if (!std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+        if (!isCredential(h.name)) {
             filtered[i] = h;
             i += 1;
         }
     }
-    out.extra = filtered;
-    return out;
+    return filtered;
+}
+
+fn isCredential(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "authorization") or std.ascii.eqlIgnoreCase(name, "private-token");
 }
 
 /// Builds an HTTP client that honours HTTP_PROXY, HTTPS_PROXY and ALL_PROXY.
@@ -260,37 +334,29 @@ pub fn getBody(allocator: std.mem.Allocator, client: *std.http.Client, url: []co
 }
 
 fn getBodyOnce(allocator: std.mem.Allocator, client: *std.http.Client, url: []const u8, extra_headers: []const std.http.Header, limit: usize, watch: *timeout.Watch) ![]const u8 {
-    const uri = try std.Uri.parse(url);
-    var req = try client.request(.GET, uri, .{
-        .redirect_behavior = @enumFromInt(5),
-        .extra_headers = extra_headers,
-        .headers = .{
-            .user_agent = .{ .override = "bin-cli" },
-            // Keep-alive (default): the client pools the connection, so a
-            // burst of requests to the same host (e.g. update checks across
-            // many binaries) reuses the TCP+TLS connection instead of doing
-            // a fresh handshake every time. That reuse is also what turns the
-            // peer's own idle-close into a failure here — the std reports
-            // `HttpConnectionClosing` when a pooled connection is already gone —
-            // so a failed request has to take its connection out of the pool:
-            // the retry then runs on a fresh socket instead of the same dead one.
-        },
-    });
-    defer req.deinit();
-    defer watch.untrackRequest();
-    errdefer timeout.dropConnection(&req);
-    watch.trackRequest(&req);
-    try req.sendBodiless();
-
+    var req: ?std.http.Client.Request = null;
+    defer if (req) |*r| r.deinit();
+    errdefer if (req) |*r| timeout.dropConnection(r);
     var head_buf: [2048]u8 = undefined;
-    var resp = try req.receiveHead(&head_buf);
-    watch.trackRequest(&req); // a redirect swapped in a new connection
-    if (resp.head.status != .ok) return error.RequestFailed;
+    // Keep-alive (default): the client pools the connection, so a burst of
+    // requests to the same host (e.g. update checks across many binaries)
+    // reuses the TCP+TLS connection instead of doing a fresh handshake every
+    // time. A failed request drops its connection so the retry uses a fresh
+    // socket (see timeout.zig).
+    var res = try openAuthGet(allocator, client, url, &req, &head_buf, .{
+        .extra_headers = extra_headers,
+        .user_agent = "bin-cli",
+        .connection = null,
+        .accept_encoding = null,
+        .watch = watch,
+    });
+    defer watch.untrackRequest();
+    if (res.resp.head.status != .ok) return error.RequestFailed;
 
     var decompress_buf: [std.compress.flate.max_window_len]u8 = undefined;
     var decompress: std.http.Decompress = undefined;
     var transfer_buffer: [8192]u8 = undefined;
-    var reader = resp.readerDecompressing(&transfer_buffer, &decompress, &decompress_buf);
+    var reader = res.resp.readerDecompressing(&transfer_buffer, &decompress, &decompress_buf);
     // Read in chunks so `touch()` measures inactivity across the whole body.
     var list = std.ArrayList(u8).empty;
     errdefer list.deinit(allocator);
@@ -360,4 +426,78 @@ test "http_util: a shared certificate bundle is never rescanned by its copy" {
 
     try shareCerts(&source, &copy);
     try std.testing.expect(!@atomicLoad(bool, &copy.next_https_rescan_certs, .acquire));
+}
+
+test "http_util: sameOrigin compares scheme, host and port" {
+    try std.testing.expect(sameOrigin("https://GitLab.Test/api/v4", "https://gitlab.test:443/asset"));
+    try std.testing.expect(sameOrigin("http://example.com:80/a", "http://EXAMPLE.COM/b"));
+    try std.testing.expect(!sameOrigin("http://example.com/a", "https://example.com/b"));
+    try std.testing.expect(!sameOrigin("https://example.com/a", "https://example.com:8443/b"));
+    try std.testing.expect(!sameOrigin("https://example.com/a", "https://evil.example.com/b"));
+    try std.testing.expect(!sameOrigin("https://example.com/a", "http://example.com/b"));
+}
+
+fn readSocketOnce(conn: *std.net.Server.Connection, buf: []u8) !usize {
+    if (@import("builtin").os.tag == .windows) {
+        const rc = std.os.windows.recvfrom(conn.stream.handle, buf.ptr, buf.len, 0, null, null);
+        if (rc == std.os.windows.ws2_32.SOCKET_ERROR) return error.ReadFailed;
+        return @intCast(rc);
+    }
+    return std.posix.read(conn.stream.handle, buf);
+}
+
+test "http_util: credential headers are dropped when a redirect leaves the origin" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var first = try addr.listen(.{ .reuse_address = true });
+    defer first.deinit();
+    var second = try addr.listen(.{ .reuse_address = true });
+    defer second.deinit();
+    const first_port = first.listen_address.getPort();
+    const second_port = second.listen_address.getPort();
+
+    const redirect = try std.fmt.allocPrint(allocator, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{d}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{second_port});
+    defer allocator.free(redirect);
+    const ok = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody";
+
+    const Serve = struct {
+        fn run(server: *std.net.Server, response: []const u8, saw_creds: ?*bool) void {
+            var conn = server.accept() catch return;
+            defer conn.stream.close();
+            var buf: [4096]u8 = undefined;
+            const n = readSocketOnce(&conn, &buf) catch return;
+            if (saw_creds) |flag| {
+                flag.* = std.ascii.indexOfIgnoreCase(buf[0..n], "authorization:") != null or
+                    std.ascii.indexOfIgnoreCase(buf[0..n], "private-token:") != null;
+            }
+            conn.stream.writeAll(response) catch {};
+        }
+    };
+
+    var saw_creds = false;
+    const t1 = try std.Thread.spawn(.{}, Serve.run, .{ &first, redirect, null });
+    const t2 = try std.Thread.spawn(.{}, Serve.run, .{ &second, ok, &saw_creds });
+
+    const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/asset", .{first_port});
+    defer allocator.free(url);
+    const headers = [_]std.http.Header{
+        .{ .name = "Authorization", .value = "token secret" },
+        .{ .name = "PRIVATE-TOKEN", .value = "gitlab-secret" },
+    };
+    var client = initClient(allocator);
+    var req: ?std.http.Client.Request = null;
+    defer if (req) |*r| r.deinit();
+    var head_buf: [1024]u8 = undefined;
+    var res = try openAuthGet(allocator, &client, url, &req, &head_buf, .{ .extra_headers = &headers });
+    var body_buf: [64]u8 = undefined;
+    var reader = res.resp.reader(&body_buf);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    _ = try reader.streamRemaining(&out.writer);
+    try std.testing.expectEqualStrings("body", out.written());
+    t1.join();
+    t2.join();
+    try std.testing.expect(!saw_creds);
 }

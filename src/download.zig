@@ -201,10 +201,6 @@ const max_memory_download = 4 * 1024 * 1024 * 1024; // 4GB
 
 fn fetchDownloadInfo(allocator: std.mem.Allocator, client: *std.http.Client, url: []const u8, extra_headers: []const std.http.Header, watch: *timeout.Watch) !DownloadInfo {
     const req_client = http_util.clientFor(allocator, client, url);
-    const uri = std.Uri.parse(url) catch |err| {
-        std.log.err("Failed to parse URL '{s}': {}", .{ url, err });
-        return err;
-    };
 
     // Probe with a tiny range. A 206 proves the server honours Range and gives
     // the true total size in Content-Range; a 200 means the transfer must fall
@@ -217,39 +213,23 @@ fn fetchDownloadInfo(allocator: std.mem.Allocator, client: *std.http.Client, url
     defer allocator.free(probe_headers);
     @memcpy(probe_headers[0..extra_headers.len], extra_headers);
     probe_headers[extra_headers.len] = .{ .name = "Range", .value = range };
-    const rh = try http_util.splitAuth(allocator, probe_headers);
-    defer allocator.free(rh.extra);
-    var req = req_client.request(.GET, uri, .{
-        .redirect_behavior = @enumFromInt(5),
-        .extra_headers = rh.extra,
-        .headers = .{
-            .user_agent = .{ .override = "bin-zig-cli" },
-            .connection = .{ .override = "close" },
-            .accept_encoding = .{ .override = "identity" },
-            .authorization = if (rh.authorization) |a| .{ .override = a } else .default,
-        },
-    }) catch |err| {
-        std.log.err("Failed to create HTTP request for '{s}': {}", .{ url, err });
-        return err;
-    };
-    defer req.deinit();
-    defer watch.untrackRequest();
-    watch.trackRequest(&req);
-    try req.sendBodiless();
-
+    var req: ?std.http.Client.Request = null;
+    defer if (req) |*r| r.deinit();
     var head_buf: [4096]u8 = undefined;
-    const resp = req.receiveHead(&head_buf) catch |err| {
+    const res = http_util.openAuthGet(allocator, req_client, url, &req, &head_buf, .{
+        .extra_headers = probe_headers,
+        .watch = watch,
+    }) catch |err| {
         std.log.err("Failed to receive HTTP response headers: {}", .{err});
         return err;
     };
-    watch.trackRequest(&req);
+    defer watch.untrackRequest();
+    const resp = res.resp;
 
     if (resp.head.status != .ok and resp.head.status != .partial_content) {
         std.log.err("HTTP request failed with status {}", .{@intFromEnum(resp.head.status)});
         return error.DownloadFailed;
     }
-
-    const final_url = try std.fmt.allocPrint(allocator, "{f}", .{req.uri});
 
     var size: u64 = 0;
     if (resp.head.content_length) |cl| {
@@ -273,7 +253,7 @@ fn fetchDownloadInfo(allocator: std.mem.Allocator, client: *std.http.Client, url
         }
     }
     return .{
-        .final_url = final_url,
+        .final_url = res.final_url,
         .size = size,
         .supports_ranges = supports_ranges,
     };
@@ -281,27 +261,15 @@ fn fetchDownloadInfo(allocator: std.mem.Allocator, client: *std.http.Client, url
 
 fn downloadStreaming(allocator: std.mem.Allocator, client: *std.http.Client, url: []const u8, file: std.fs.File, watch: *timeout.Watch, options: DownloadOptions) !void {
     const req_client = http_util.clientFor(allocator, client, url);
-    const uri = try std.Uri.parse(url);
-    const rh = try http_util.splitAuth(allocator, options.extra_headers);
-    defer allocator.free(rh.extra);
-    var req = try req_client.request(.GET, uri, .{
-        .redirect_behavior = @enumFromInt(5),
-        .extra_headers = rh.extra,
-        .headers = .{
-            .user_agent = .{ .override = "bin-zig-cli" },
-            .connection = .{ .override = "close" },
-            .accept_encoding = .{ .override = "identity" },
-            .authorization = if (rh.authorization) |a| .{ .override = a } else .default,
-        },
-    });
-    defer req.deinit();
-    defer watch.untrackRequest();
-    watch.trackRequest(&req);
-    try req.sendBodiless();
-
+    var req: ?std.http.Client.Request = null;
+    defer if (req) |*r| r.deinit();
     var head_buf: [1024]u8 = undefined;
-    var resp = try req.receiveHead(&head_buf);
-    watch.trackRequest(&req); // a redirect swapped in a new connection
+    const res = try http_util.openAuthGet(allocator, req_client, url, &req, &head_buf, .{
+        .extra_headers = options.extra_headers,
+        .watch = watch,
+    });
+    defer watch.untrackRequest();
+    var resp = res.resp;
     if (resp.head.status != .ok) return error.DownloadFailed;
 
     const total_size = resp.head.content_length orelse 0;
@@ -573,10 +541,6 @@ fn downloadChunk(ctx: *Context) void {
     watch.beginWithEscalation(label, false);
     defer watch.end();
 
-    const uri = std.Uri.parse(ctx.url) catch {
-        ctx.failed.store(true, .monotonic);
-        return;
-    };
     const range_header = std.fmt.bufPrint(&ctx.range_buf, "bytes={d}-{d}", .{ ctx.start, ctx.end }) catch {
         ctx.failed.store(true, .monotonic);
         return;
@@ -589,42 +553,19 @@ fn downloadChunk(ctx: *Context) void {
     defer ctx.allocator.free(headers);
     @memcpy(headers[0..ctx.extra_headers.len], ctx.extra_headers);
     headers[ctx.extra_headers.len] = .{ .name = "Range", .value = range_header };
-    const rh = http_util.splitAuth(ctx.allocator, headers) catch {
-        ctx.failed.store(true, .monotonic);
-        return;
-    };
-    defer ctx.allocator.free(rh.extra);
-
-    var req = ctx.client.request(.GET, uri, .{
-        .redirect_behavior = @enumFromInt(5),
-        .extra_headers = rh.extra,
-        .headers = .{
-            .user_agent = .{ .override = "bin-zig-cli" },
-            .connection = .{ .override = "close" },
-            .accept_encoding = .{ .override = "identity" },
-            .authorization = if (rh.authorization) |a| .{ .override = a } else .default,
-        },
-    }) catch |err| {
-        std.log.err("Thread {}: request failed: {any}", .{ ctx.id, err });
-        ctx.failed.store(true, .monotonic);
-        return;
-    };
-    defer req.deinit();
-    defer watch.untrackRequest();
-    watch.trackRequest(&req);
-    req.sendBodiless() catch |err| {
-        std.log.err("Thread {}: sendBodiless failed: {any}", .{ ctx.id, err });
-        ctx.failed.store(true, .monotonic);
-        return;
-    };
-
+    var req: ?std.http.Client.Request = null;
+    defer if (req) |*r| r.deinit();
     var head_buf: [1024]u8 = undefined;
-    var resp = req.receiveHead(&head_buf) catch |err| {
+    const res = http_util.openAuthGet(ctx.allocator, ctx.client, ctx.url, &req, &head_buf, .{
+        .extra_headers = headers,
+        .watch = &watch,
+    }) catch |err| {
         std.log.err("Thread {}: receiveHead failed: {any}", .{ ctx.id, err });
         ctx.failed.store(true, .monotonic);
         return;
     };
-    watch.trackRequest(&req); // a redirect swapped in a new connection
+    defer watch.untrackRequest();
+    var resp = res.resp;
     if (resp.head.status == .ok) {
         // The probe saw a 206, so this is a server changing its answer. Fall
         // back to one stream rather than assembling four copies of byte zero.
