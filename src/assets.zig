@@ -185,35 +185,58 @@ pub const Filter = struct {
 
     /// True when `name` names an OS other than this build's and does not name
     /// this one. Markers are compared as whole tokens, because "darwin"
-    /// contains the Windows marker "win" as a substring.
+    /// contains the Windows marker "win" as a substring. Compound tokens are
+    /// also split at camelCase boundaries and at long leading OS prefixes
+    /// ("LinuxAppImage", "linuxappimage"), and OS-specific executable
+    /// extensions count as OS markers too.
     fn targetsOtherOs(name: []const u8) bool {
-        var buf: [256]u8 = undefined;
-        const n = @min(name.len, buf.len);
-        const lower = std.ascii.lowerString(buf[0..n], name[0..n]);
+        const builtin = @import("builtin");
+        if (std.ascii.endsWithIgnoreCase(name, ".appimage") and builtin.os.tag != .linux) return true;
+        if (std.ascii.endsWithIgnoreCase(name, ".dmg") and builtin.os.tag != .macos) return true;
 
         var saw_current = false;
         var saw_other = false;
-        var it = std.mem.tokenizeAny(u8, lower, "._-+~ @,/\\()[]{}");
-        while (it.next()) |token| {
-            var current = false;
-            for (utils.getOsKeywords()) |kw| {
-                if (std.mem.eql(u8, token, kw)) {
-                    current = true;
-                    break;
-                }
+        var it = std.mem.tokenizeAny(u8, name, "._-+~ @,/\\()[]{}");
+        while (it.next()) |piece| {
+            var start: usize = 0;
+            for (piece, 0..) |c, i| {
+                const boundary = i > start and std.ascii.isUpper(c) and
+                    (std.ascii.isLower(piece[i - 1]) or std.ascii.isDigit(piece[i - 1]));
+                if (!boundary and i + 1 != piece.len) continue;
+                classifyOsToken(piece[start..if (boundary) i else piece.len], &saw_current, &saw_other);
+                if (boundary) start = i;
             }
-            if (current) {
-                saw_current = true;
-                continue;
-            }
+            var buf: [256]u8 = undefined;
+            const n = @min(piece.len, buf.len);
+            const lower = std.ascii.lowerString(buf[0..n], piece[0..n]);
             for (os_markers) |kw| {
-                if (std.mem.eql(u8, token, kw)) {
-                    saw_other = true;
+                // Only long markers are allowed as glued prefixes: "win" in
+                // "window" or "mac" in "machine" must not be an OS match.
+                if (kw.len >= 4 and std.mem.startsWith(u8, lower, kw)) {
+                    classifyOsToken(kw, &saw_current, &saw_other);
                     break;
                 }
             }
         }
         return saw_other and !saw_current;
+    }
+
+    fn classifyOsToken(token: []const u8, saw_current: *bool, saw_other: *bool) void {
+        var buf: [64]u8 = undefined;
+        const n = @min(token.len, buf.len);
+        const lower = std.ascii.lowerString(buf[0..n], token[0..n]);
+        for (utils.getOsKeywords()) |kw| {
+            if (std.mem.eql(u8, lower, kw)) {
+                saw_current.* = true;
+                return;
+            }
+        }
+        for (os_markers) |kw| {
+            if (std.mem.eql(u8, lower, kw)) {
+                saw_other.* = true;
+                return;
+            }
+        }
     }
 
     fn scoreAssets(allocator: std.mem.Allocator, repo_name: []const u8, as: []const Asset) ![]FilteredAsset {
@@ -515,7 +538,7 @@ pub const Filter = struct {
 
         var zip_file = try std.fs.cwd().openFile(zip_path, .{});
         defer zip_file.close();
-        var r_buf: [8192]u8 = undefined;
+    var r_buf: [8192]u8 align(16) = undefined;
         var reader = zip_file.reader(&r_buf);
         // Custom extraction: std.zip.extract uses a flate buffer of exactly
         // max_window_len, which panics with "reached unreachable code" on
@@ -1188,6 +1211,35 @@ test "assets: OS markers in asset names are matched as tokens" {
             try testing.expect(Filter.targetsOtherOs("status-linux-amd64.tar.gz"));
             try testing.expect(!Filter.targetsOtherOs("status-darwin-amd64"));
             try testing.expect(!Filter.targetsOtherOs("status-macos-arm64"));
+        },
+        else => {},
+    }
+}
+
+// Sniffnet v1.6.0 ships only .msi for Windows (excluded as an installer) and
+// "Sniffnet_LinuxAppImage_amd64.AppImage"; the glued "LinuxAppImage" token
+// used to slip past the OS guard and get installed on Windows as an ELF.
+test "assets: compound OS words and OS-specific extensions are rejected" {
+    const builtin = @import("builtin");
+    switch (builtin.os.tag) {
+        .windows => {
+            try testing.expect(Filter.targetsOtherOs("Sniffnet_LinuxAppImage_amd64.AppImage"));
+            try testing.expect(Filter.targetsOtherOs("sniffnet_linuxappimage_amd64.appimage"));
+            try testing.expect(Filter.targetsOtherOs("Sniffnet_macOS_AppleSilicon.dmg"));
+            try testing.expect(Filter.targetsOtherOs("tool_LinuxAmd64.zip"));
+            try testing.expect(!Filter.targetsOtherOs("status-windows-amd64.exe"));
+            try testing.expect(!Filter.targetsOtherOs("tool_machine.zip"));
+        },
+        .linux => {
+            try testing.expect(!Filter.targetsOtherOs("Sniffnet_LinuxAppImage_amd64.AppImage"));
+            try testing.expect(!Filter.targetsOtherOs("sniffnet_linuxappimage_amd64.appimage"));
+            try testing.expect(Filter.targetsOtherOs("Sniffnet_macOS_AppleSilicon.dmg"));
+            try testing.expect(Filter.targetsOtherOs("status-windows-amd64.exe"));
+        },
+        .macos => {
+            try testing.expect(Filter.targetsOtherOs("Sniffnet_LinuxAppImage_amd64.AppImage"));
+            try testing.expect(Filter.targetsOtherOs("sniffnet_linuxappimage_amd64.appimage"));
+            try testing.expect(!Filter.targetsOtherOs("Sniffnet_macOS_AppleSilicon.dmg"));
         },
         else => {},
     }

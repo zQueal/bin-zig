@@ -83,7 +83,7 @@ pub fn openAuthGet(
         const next_uri = try uri.resolveInPlace(loc.len, &aux_buf);
         const next_url = try std.fmt.allocPrint(allocator, "{f}", .{next_uri});
 
-        var discard_buf: [1024]u8 = undefined;
+        var discard_buf: [1024]u8 align(16) = undefined;
         const body_reader = r.reader.bodyReader(&discard_buf, resp.head.transfer_encoding, resp.head.content_length);
         _ = body_reader.discardRemaining() catch {
             r.connection.?.closing = true;
@@ -347,26 +347,30 @@ fn getBodyOnce(allocator: std.mem.Allocator, client: *std.http.Client, url: []co
         .extra_headers = extra_headers,
         .user_agent = "bin-cli",
         .connection = null,
-        .accept_encoding = null,
+        // Identity keeps the body length equal to Content-Length so the reader
+        // can stop exactly at the end (see below).
+        .accept_encoding = "identity",
         .watch = watch,
     });
     defer watch.untrackRequest();
     if (res.resp.head.status != .ok) return error.RequestFailed;
-
-    var decompress_buf: [std.compress.flate.max_window_len]u8 = undefined;
-    var decompress: std.http.Decompress = undefined;
-    var transfer_buffer: [8192]u8 = undefined;
-    var reader = res.resp.readerDecompressing(&transfer_buffer, &decompress, &decompress_buf);
+    var transfer_buffer: [8192]u8 align(16) = undefined;
+    var reader = res.resp.reader(&transfer_buffer);
     // Read in chunks so `touch()` measures inactivity across the whole body.
     var list = std.ArrayList(u8).empty;
     errdefer list.deinit(allocator);
-    var buf: [8192]u8 = undefined;
+    var buf: [8192]u8 align(16) = undefined;
+    const content_length = res.resp.head.content_length orelse std.math.maxInt(usize);
+    var consumed: usize = 0;
     while (true) {
-        const n = try reader.readSliceShort(&buf);
+        if (consumed >= content_length) break;
+        const want = @min(buf.len, content_length - consumed);
+        const n = try reader.readSliceShort(buf[0..want]);
         if (n == 0) break;
         watch.touch();
         if (list.items.len + n > limit) return error.StreamTooLong;
         try list.appendSlice(allocator, buf[0..n]);
+        consumed += n;
     }
     if (watch.stalled()) return error.Stalled;
     return list.toOwnedSlice(allocator);
@@ -435,6 +439,37 @@ test "http_util: sameOrigin compares scheme, host and port" {
     try std.testing.expect(!sameOrigin("https://example.com/a", "https://example.com:8443/b"));
     try std.testing.expect(!sameOrigin("https://example.com/a", "https://evil.example.com/b"));
     try std.testing.expect(!sameOrigin("https://example.com/a", "http://example.com/b"));
+}
+
+test "http_util: getJson reads an identity Content-Length response" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(.{ .reuse_address = true });
+    defer server.deinit();
+    const port = server.listen_address.getPort();
+    const body = "\"hello world\"";
+    const response = try std.fmt.allocPrint(allocator, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
+    defer allocator.free(response);
+
+    const Serve = struct {
+        fn run(s: *std.net.Server, resp: []const u8) void {
+            var conn = s.accept() catch return;
+            defer conn.stream.close();
+            var buf: [1024]u8 align(16) = undefined;
+            _ = readSocketOnce(&conn, &buf) catch return;
+            conn.stream.writeAll(resp) catch {};
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Serve.run, .{ &server, response });
+
+    const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/json", .{port});
+    defer allocator.free(url);
+    var client = initClient(allocator);
+    const parsed = try getJson(allocator, &client, url, &.{});
+    try std.testing.expectEqualStrings("hello world", parsed.string);
+    t.join();
 }
 
 fn readSocketOnce(conn: *std.net.Server.Connection, buf: []u8) !usize {

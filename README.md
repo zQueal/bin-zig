@@ -264,6 +264,12 @@ the fixes listed above, so it is no longer a moving `dev` build.
 `bin -v/--version` prints the version from `src/version.zig`; bump that and
 `.version` in `build.zig.zon` together.
 
+Release `v1.1.7` fixes the OS guard for glued compound names such as
+`Sniffnet_LinuxAppImage_amd64.AppImage` and OS-specific formats (`.AppImage`,
+`.dmg`), so a Windows-only release of `.msi` installers no longer installs a
+Linux binary. It also fixes a Zig 0.15.2 HTTP body-reader crash on identity
+`Content-Length` responses and aligns stack buffers on the HTTP and zip paths.
+
 ## License
 
 MIT

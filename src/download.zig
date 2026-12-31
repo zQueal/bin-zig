@@ -275,13 +275,13 @@ fn downloadStreaming(allocator: std.mem.Allocator, client: *std.http.Client, url
     const total_size = resp.head.content_length orelse 0;
     var downloaded: u64 = 0;
 
-    var transfer_buffer: [8192]u8 = undefined;
+    var transfer_buffer: [8192]u8 align(16) = undefined;
     var reader = resp.reader(&transfer_buffer);
-    var write_buf: [8192]u8 = undefined;
+    var write_buf: [8192]u8 align(16) = undefined;
     var writer = file.writerStreaming(&write_buf);
 
-    var buf: [8192]u8 = undefined;
-    var stdout_buf: [256]u8 = undefined;
+    var buf: [8192]u8 align(16) = undefined;
+    var stdout_buf: [256]u8 align(16) = undefined;
     var stdout_file = std.fs.File.stdout();
     var stdout = stdout_file.writer(&stdout_buf);
     var last_len: usize = 0;
