@@ -144,7 +144,7 @@ pub const Provider = struct {
 fn isForgejo(allocator: std.mem.Allocator, host: []const u8) bool {
     if (@import("builtin").is_test) return false; // keep tests hermetic
     const url = std.fmt.allocPrint(allocator, "https://{s}/api/forgejo/v1/version", .{host}) catch return false;
-    var client = http_util.initClientWithCerts(std.heap.smp_allocator);
+    var client = http_util.initClientWithCerts(http_util.processAllocator());
     const value = http_util.getJson(allocator, &client, url, &.{}) catch return false;
     if (value != .object) return false;
     const version = value.object.get("version") orelse return false;

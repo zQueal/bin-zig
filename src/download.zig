@@ -83,7 +83,7 @@ pub fn download(allocator: std.mem.Allocator, client: *std.http.Client, url: []c
         // allocator and its buffers are never freed (process-lifetime memory,
         // like the arena the rest of the program uses).
         const thread = try std.Thread.spawn(.{}, FileAttempt.entry, .{
-            std.heap.smp_allocator, client, url, dest_path, options, watch, attempt,
+            http_util.processAllocator(), client, url, dest_path, options, watch, attempt,
         });
         if (!timeout.waitForAttempt(watch, &attempt.done)) {
             watch.abandon();

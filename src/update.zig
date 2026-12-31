@@ -74,7 +74,7 @@ pub fn update(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
     // Build the list of binaries that need a network version check (skipping
     // excluded and pinned ones with the same log lines as the reference).
     var jobs = std.ArrayList(CheckJob).empty;
-    defer jobs.deinit(std.heap.smp_allocator);
+    defer jobs.deinit(http_util.processAllocator());
     for (bin_paths.items, 0..) |p, idx| {
         const b = bins_to_process.get(p).?;
         if (excluded.contains(p)) {
@@ -85,7 +85,7 @@ pub fn update(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
             std.log.info("{s} is a pinned binary", .{p});
             continue;
         }
-        try jobs.append(std.heap.smp_allocator, .{
+        try jobs.append(http_util.processAllocator(), .{
             .index = idx,
             .path = p,
             .bin = b,
@@ -96,9 +96,9 @@ pub fn update(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
     // Check all binaries concurrently: the version checks are independent
     // network round-trips, so a small thread pool turns ~N seconds of
     // sequential latency into ~N/parallelism. The workers allocate from the
-    // thread-safe std.heap.smp_allocator (the main arena is not thread-safe).
+    // thread-safe http_util.processAllocator() (the main arena is not thread-safe).
     var check_ctx = CheckCtx{
-        .allocator = std.heap.smp_allocator,
+        .allocator = http_util.processAllocator(),
         .conf = conf,
         .jobs = jobs.items,
     };
@@ -106,7 +106,7 @@ pub fn update(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
     if (check_ctx.alloc_failed) return error.OutOfMemory;
 
     var results = check_ctx.results;
-    defer results.deinit(std.heap.smp_allocator);
+    defer results.deinit(http_util.processAllocator());
     // Workers finish in arbitrary order; restore config order before any
     // output or config write so a parallel run reads like a sequential one.
     std.mem.sort(CheckResult, results.items, {}, lessCheckResult);
@@ -155,7 +155,7 @@ pub fn update(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
     // never touch the config (its map and its JSON file are not thread-safe);
     // their results are applied here in config order after every join.
     var update_ctx = UpdateCtx{
-        .allocator = std.heap.smp_allocator,
+        .allocator = http_util.processAllocator(),
         .env = env,
         .opts = opts,
         .jobs = update_jobs.items,
@@ -165,7 +165,7 @@ pub fn update(allocator: std.mem.Allocator, conf: *config.Config, env: std.proce
     if (update_ctx.alloc_failed) return error.OutOfMemory;
 
     var updated = update_ctx.results;
-    defer updated.deinit(std.heap.smp_allocator);
+    defer updated.deinit(http_util.processAllocator());
     std.mem.sort(UpdateResult, updated.items, {}, lessUpdateResult);
 
     var first_err: ?anyerror = null;
@@ -287,11 +287,11 @@ fn runParallel(Ctx: type, ctx: *Ctx, comptime worker: fn (*Ctx) void, limit: usi
         worker(ctx);
         return;
     }
-    const threads = std.heap.smp_allocator.alloc(std.Thread, limit) catch {
+    const threads = http_util.processAllocator().alloc(std.Thread, limit) catch {
         worker(ctx);
         return;
     };
-    defer std.heap.smp_allocator.free(threads);
+    defer http_util.processAllocator().free(threads);
 
     var spawned: usize = 0;
     while (spawned < limit) : (spawned += 1) {

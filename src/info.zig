@@ -16,7 +16,7 @@ pub fn info(allocator: std.mem.Allocator) !void {
     // Process-lifetime and thread-safe: a stalled attempt can be abandoned while
     // still inside this client (see timeout.zig), so it is never torn down, and
     // its allocator must be safe to use from the attempt threads.
-    var client = http_util.initClientWithCerts(std.heap.smp_allocator);
+    var client = http_util.initClientWithCerts(http_util.processAllocator());
 
     const github_token = github.defaultToken(allocator) catch "";
     const gitlab_token = std.process.getEnvVarOwned(allocator, "GITLAB_TOKEN") catch "";

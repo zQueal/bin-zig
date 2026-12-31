@@ -7,6 +7,20 @@ const timeout = @import("timeout.zig");
 
 pub const max_json_body = 64 * 1024 * 1024;
 
+/// Process-lifetime, thread-safe allocator for parallel workers and attempts
+/// that can outlive their spawning stack frame. Zig 0.15.2's smp_allocator
+/// keeps per-thread free lists whose links can be corrupted under heavy
+/// multi-threaded churn (observed as "incorrect alignment" in
+/// SmpAllocator.alloc from collectZipEntries); an arena never frees or reuses
+/// a slot, so no free list can be corrupted. Commands are short-lived, so the
+/// memory is reclaimed at process exit.
+var process_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+var process_safe = std.heap.ThreadSafeAllocator{ .child_allocator = process_arena.allocator() };
+
+pub fn processAllocator() std.mem.Allocator {
+    return process_safe.allocator();
+}
+
 /// SameOrigin reports whether two URLs share scheme, host and port, using the
 /// default port for each scheme (upstream #337).
 pub fn sameOrigin(a: []const u8, b: []const u8) bool {
@@ -120,7 +134,7 @@ fn isCredential(name: []const u8) bool {
 /// shared httpclient.Client behaviour needs this explicit call.
 pub fn initClient(allocator: std.mem.Allocator) std.http.Client {
     var client = std.http.Client{ .allocator = allocator };
-    client.initDefaultProxies(std.heap.smp_allocator) catch |err| {
+    client.initDefaultProxies(processAllocator()) catch |err| {
         std.log.debug("could not read proxy environment: {s}", .{@errorName(err)});
     };
     return client;
@@ -173,8 +187,8 @@ pub fn clientFor(allocator: std.mem.Allocator, client: *std.http.Client, url: []
     defer bypass_mutex.unlock();
     if (bypass_client) |existing| return existing;
 
-    const bypass = std.heap.smp_allocator.create(std.http.Client) catch return client;
-    bypass.* = .{ .allocator = std.heap.smp_allocator };
+    const bypass = processAllocator().create(std.http.Client) catch return client;
+    bypass.* = .{ .allocator = processAllocator() };
     // Share the caller's (already rescanned) certificate bundle instead of
     // paying for another rescan on every bypassed host.
     shareCerts(client, bypass) catch {};
@@ -314,7 +328,7 @@ pub fn getBody(allocator: std.mem.Allocator, client: *std.http.Client, url: []co
         // the thread-safe allocator instead, and its result is never freed,
         // matching how the rest of the program treats process-lifetime memory.
         const thread = try std.Thread.spawn(.{}, Attempt.entry, .{
-            std.heap.smp_allocator, request_client, url, extra_headers, limit, watch, attempt,
+            processAllocator(), request_client, url, extra_headers, limit, watch, attempt,
         });
         if (!timeout.waitForAttempt(watch, &attempt.done)) {
             watch.abandon();

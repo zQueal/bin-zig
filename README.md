@@ -270,6 +270,13 @@ Release `v1.1.7` fixes the OS guard for glued compound names such as
 Linux binary. It also fixes a Zig 0.15.2 HTTP body-reader crash on identity
 `Content-Length` responses and aligns stack buffers on the HTTP and zip paths.
 
+Release `v1.1.8` replaces `std.heap.smp_allocator` on the concurrent
+fetch/extract/install path with a single thread-safe, process-lifetime arena.
+Zig 0.15.2's `SmpAllocator` could corrupt its per-thread free list under
+multi-threaded update churn, surfacing as an `incorrect alignment` panic inside
+`collectZipEntries` (observed from elvish but not PowerShell). An arena never
+frees slots, so no free list can be corrupted.
+
 ## License
 
 MIT

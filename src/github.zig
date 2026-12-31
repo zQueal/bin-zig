@@ -323,7 +323,7 @@ const GhCommand = struct {
 
     fn execute(self: *GhCommand) void {
         const result = std.process.Child.run(.{
-            .allocator = std.heap.smp_allocator,
+            .allocator = http_util.processAllocator(),
             .argv = &[_][]const u8{ "gh", "auth", "token", "--hostname", "github.com" },
             .max_output_bytes = 64 * 1024,
         }) catch |err| {
@@ -333,11 +333,11 @@ const GhCommand = struct {
         };
         if (result.term != .Exited or result.term.Exited != 0) {
             self.err = error.GhAuthFailed;
-            std.heap.smp_allocator.free(result.stdout);
+            http_util.processAllocator().free(result.stdout);
         } else {
             self.out = std.mem.trim(u8, result.stdout, " \t\r\n");
         }
-        std.heap.smp_allocator.free(result.stderr);
+        http_util.processAllocator().free(result.stderr);
         self.done.store(true, .release);
     }
 };
@@ -345,7 +345,7 @@ const GhCommand = struct {
 /// Runs `gh auth token` on its own thread so a hung gh cannot block bin. The
 /// goroutine equivalent is bounded by exec.CommandContext in the reference.
 fn readGhCliToken() ?[]const u8 {
-    const state = std.heap.smp_allocator.create(GhCommand) catch return null;
+    const state = http_util.processAllocator().create(GhCommand) catch return null;
     state.* = .{};
     const thread = std.Thread.spawn(.{}, GhCommand.execute, .{state}) catch return null;
 
